@@ -15,7 +15,9 @@
 // Usage: node scripts/bench-sox-buffer.js [seconds]
 
 const { spawn, execFileSync } = require('child_process');
+const fs = require('fs');
 const { buildDownmixStageArgs, percentileNearestRank } = require('../sox-args');
+const { openFifo } = require('../sox-pipeline');
 
 const SECONDS = Number(process.argv[2] || 60);
 const RATE_BYTES = 32000; // 16 kHz * 16-bit * mono
@@ -68,20 +70,23 @@ function run(name, flags) {
       '-q', '-n', '-r', '16000', '-b', '16', '-c', '1', '-e', 'signed-integer', '-t', 'raw', '-',
       'synth', String(SECONDS), 'sine', '440',
     ], { stdio: ['ignore', 'pipe', 'pipe'] });
-    const pv = spawn('pv', ['-q', '-L', String(RATE_BYTES)], { stdio: ['pipe', 'pipe', 'inherit'] });
+    // Not a node pipe: sox would take it for a short file (see sox-pipeline.js).
+    const { readFd, writeFd } = openFifo();
+    const pv = spawn('pv', ['-q', '-L', String(RATE_BYTES)], { stdio: ['pipe', writeFd, 'inherit'] });
     const soxArgs = [
       '-q',
       ...flags,
       '-t', 'raw', '-r', '16000', '-c', '1', '-b', '16', '-e', 'signed-integer', '-',
       '-t', 'raw', '-r', '16000', '-c', '1', '-b', '16', '-e', 'signed-integer', '-',
     ];
-    const sox = spawn('sox', soxArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
+    const sox = spawn('sox', soxArgs, { stdio: [readFd, 'pipe', 'pipe'] });
+    fs.closeSync(readFd);
+    fs.closeSync(writeFd);
 
     let err = '';
     sox.stderr.on('data', (d) => { err += d.toString(); });
     gen.stderr.on('data', () => {});
     gen.stdout.pipe(pv.stdin);
-    pv.stdout.pipe(sox.stdin);
 
     const events = [];
     const t0 = process.hrtime.bigint();
