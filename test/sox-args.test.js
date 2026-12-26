@@ -22,12 +22,12 @@ const {
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
 
-test('defaults: 131072 input and coreaudio buffers, quiet', () => {
+test('defaults: 131072 input buffer, 32768 coreaudio buffer, quiet', () => {
   const cfg = resolveSoxBufferConfig({});
   assert.strictEqual(cfg.inputBufferBytes, 131072);
-  assert.strictEqual(cfg.bufferBytes, 131072);
+  assert.strictEqual(cfg.bufferBytes, 32768);
   assert.strictEqual(DEFAULT_SOX_INPUT_BUFFER_BYTES, 131072);
-  assert.strictEqual(DEFAULT_SOX_BUFFER_BYTES, 131072);
+  assert.strictEqual(DEFAULT_SOX_BUFFER_BYTES, 32768);
 
   const { args, warnings } = buildCoreaudioSoxArgs({
     deviceName: 'AudioBox 1818 VSL',
@@ -35,7 +35,7 @@ test('defaults: 131072 input and coreaudio buffers, quiet', () => {
     inputBufferSupported: true,
   });
   assert.deepStrictEqual(warnings, []);
-  assert.deepStrictEqual(args.slice(0, 5), ['-q', '--input-buffer', '131072', '--buffer', '131072']);
+  assert.deepStrictEqual(args.slice(0, 5), ['-q', '--input-buffer', '131072', '--buffer', '32768']);
   const t = args.indexOf('-t');
   assert.ok(t > 4, 'global buffer options precede -t');
   assert.deepStrictEqual(args.slice(t), [
@@ -101,15 +101,15 @@ test('output floor is 1024 so 8192 and 4096 both pass (old floor was 16384)', ()
 test('input floor stays 16384; invalid values fall back to each default', () => {
   assert.strictEqual(resolveSoxBufferConfig({ soxInputBufferBytes: 100 }).inputBufferBytes, 16384);
   assert.strictEqual(resolveSoxBufferConfig({ soxInputBufferBytes: 16384 }).inputBufferBytes, 16384);
-  assert.strictEqual(resolveSoxBufferConfig({ soxBufferBytes: 'nope' }).bufferBytes, 131072);
+  assert.strictEqual(resolveSoxBufferConfig({ soxBufferBytes: 'nope' }).bufferBytes, 32768);
   assert.strictEqual(resolveSoxBufferConfig({ soxInputBufferBytes: -5 }).inputBufferBytes, 131072);
-  assert.strictEqual(resolveSoxBufferConfig({ soxBufferBytes: -1 }).bufferBytes, 131072);
+  assert.strictEqual(resolveSoxBufferConfig({ soxBufferBytes: -1 }).bufferBytes, 32768);
   assert.strictEqual(normalizeBufferBytes(8192.9, 8192, 8192), 8192);
 });
 
 test('null config keys use defaults; remix stays after the output spec', () => {
   const cfg = resolveSoxBufferConfig({ soxBufferBytes: null, soxInputBufferBytes: null });
-  assert.strictEqual(cfg.bufferBytes, 131072);
+  assert.strictEqual(cfg.bufferBytes, 32768);
   assert.strictEqual(cfg.inputBufferBytes, 131072);
   const { args } = buildCoreaudioSoxArgs({
     deviceName: 'Mic',

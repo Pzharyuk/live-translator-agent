@@ -20,9 +20,10 @@
 //
 // v1.4.4 used `--buffer 8192`. On an 18-channel 44.1 kHz 32-bit device that
 // is a ~2.6 ms hardware buffer and a ~10 ms ring (coreaudio.c: 4x), and
-// broadcasts dropped with "unhandled buffer overrun". The default is 131072
-// again (~41 ms / ~165 ms) at the cost of burstier stdout. soxBufferBytes
-// overrides it.
+// broadcasts dropped with "unhandled buffer overrun". The default is now
+// 32768: enough ring slack for that device, while stdout arrives in ~1 s
+// bursts of 16 kHz mono instead of the ~4 s bursts 131072 produced (which
+// made TTS translation sound choppy). soxBufferBytes overrides it.
 //
 // `-q` turns off the progress meter, which otherwise floods stderr. Warnings
 // and errors are governed by -V and still print.
@@ -32,7 +33,7 @@
 
 const { spawnSync } = require('child_process');
 
-const DEFAULT_SOX_BUFFER_BYTES = 131072;
+const DEFAULT_SOX_BUFFER_BYTES = 32768;
 const DEFAULT_SOX_INPUT_BUFFER_BYTES = 131072;
 // Floor is far below the default so a config can go small (for example 8192 or
 // 4096) to trade overrun slack for steadier stdout. The
