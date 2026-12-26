@@ -358,6 +358,120 @@ test('single process: overruns surface even when newer stderr would push them ou
   assert.match(logs[0], /unhandled buffer overrun x1/);
 });
 
+test('two-stage: Stage A dying of SIGPIPE is blamed on stage B, with its real exit status', () => {
+  const s = setupTwoStage();
+  const { a, b } = s.lastCap();
+  b.process.kill = () => true; // already dead, just not reported yet
+  b.stderr.emit('data', Buffer.from('sox FAIL rate: broken'));
+  a.die(null, 'SIGPIPE'); // the OS may report this one first
+  b.die(2);
+  assert.strictEqual(s.logs.length, 1);
+  assert.match(s.logs[0], /stage B exited \(code=2 signal=null\): sox FAIL rate: broken$/);
+  assert.deepStrictEqual(s.clock.pendingDelays(), [500]);
+});
+
+test('a read error on a stage\'s stderr is not fatal', () => {
+  const s = setupTwoStage();
+  for (const stage of s.lastCap().stages) stage.stderr.emit('error', new Error('EIO'));
+  assert.deepStrictEqual(s.clock.pendingDelays(), []);
+});
+
+test('a leftover sox from an earlier capture is killed before a new one is spawned', () => {
+  const s = setupTwoStage();
+  s.sup.stop();
+  const leftover = fakeTwoStage().a;
+  s.guard.register(leftover.process);
+  let deadAtSpawn;
+  s.sup.start(() => { deadAtSpawn = isDead(leftover); return fakeTwoStage(); });
+  assert.strictEqual(deadAtSpawn, true);
+});
+
+test('default recorder: its generic error is reported together with sox\'s own message', () => {
+  const s = setup({ maxRetries: 0 });
+  s.sup.start(s.spawnCapture);
+  s.last().stderr.emit('data', Buffer.from('sox FAIL formats: no such device\n'));
+  // What node-record-lpcm16 emits, just before our own 'close' handler runs.
+  s.last().stdout.emit('error', 'sox has exited with error code 2.\n\nEnable debugging with the environment variable DEBUG=record.');
+  assert.strictEqual(
+    s.gaveUp[0].error.message,
+    'sox has exited with error code 2.: sox FAIL formats: no such device',
+  );
+});
+
+// --- stall watchdog. The fake clock runs due timers once per advance().
+const audio = (cap) => cap.stdout.emit('data', Buffer.alloc(16));
+
+test('stall: a capture that delivers nothing is torn down and restarted once', () => {
+  const s = setupTwoStage({ stallTimeoutMs: 5000 });
+  const { a, b } = s.lastCap();
+  a.stderr.emit('data', Buffer.from('sox WARN coreaudio: unhandled buffer overrun\n'));
+  s.clock.advance(4999);
+  assert.ok(!isDead(a) && !isDead(b));
+  s.clock.advance(1);
+  assert.ok(isDead(a) && isDead(b));
+  assert.deepStrictEqual(s.clock.pendingDelays(), [500], 'only the restart is pending');
+  assert.strictEqual(s.logs.length, 1);
+  assert.match(s.logs[0], /no audio for 5000ms.*stage A: coreaudio: unhandled buffer overrun x1$/);
+  s.clock.advance(500);
+  assert.strictEqual(s.caps.length, 2);
+});
+
+test('stall: the timeout runs from the last audio, not from the start', () => {
+  const s = setupTwoStage({ stallTimeoutMs: 5000 });
+  const cap = s.lastCap();
+  for (let i = 0; i < 10; i++) { s.clock.advance(3000); audio(cap); }
+  assert.ok(!isDead(cap.a));
+  // The pending check can be up to one period old, so step through it.
+  s.clock.advance(3000);
+  s.clock.advance(1999);
+  assert.ok(!isDead(cap.a), 'not before 5s of silence');
+  s.clock.advance(1);
+  assert.ok(isDead(cap.a));
+});
+
+test('stall: stop() cancels the watchdog', () => {
+  const s = setupTwoStage({ stallTimeoutMs: 5000 });
+  s.sup.stop();
+  assert.deepStrictEqual(s.clock.pendingDelays(), []);
+  s.clock.advance(60000);
+  assert.strictEqual(s.logs.length, 0);
+  assert.strictEqual(s.caps.length, 1);
+});
+
+test('stall: an ordinary failure cancels the watchdog of the dead capture', () => {
+  const s = setupTwoStage({ stallTimeoutMs: 5000 });
+  s.lastCap().a.die(0);
+  assert.deepStrictEqual(s.clock.pendingDelays(), [500]);
+});
+
+test('stall: 0 disables the watchdog', () => {
+  const s = setupTwoStage({ stallTimeoutMs: 0 });
+  assert.deepStrictEqual(s.clock.pendingDelays(), []);
+});
+
+test('stall: a device that never comes back uses up the retries and gives up', () => {
+  // Longer than stableMs, with one buffer of audio each time: waiting in
+  // silence must not count as 30s of clean audio.
+  const s = setupTwoStage({ stallTimeoutMs: 40000, maxRetries: 2 });
+  for (let i = 0; i < 3; i++) {
+    audio(s.lastCap());
+    s.clock.advance(40000);
+    s.clock.advance(5000);
+  }
+  assert.strictEqual(s.gaveUp.length, 1);
+  assert.strictEqual(s.gaveUp[0].attempts, 2);
+  assert.match(s.gaveUp[0].error.message, /no audio for/);
+  assert.strictEqual(s.sup.active, false);
+});
+
+test('stall: also covers the single-process recorder', () => {
+  const s = setup({ stallTimeoutMs: 5000 });
+  s.sup.start(s.spawnCapture);
+  s.clock.advance(5000);
+  assert.strictEqual(s.alive().length, 0);
+  assert.deepStrictEqual(s.clock.pendingDelays(), [500]);
+});
+
 test('describeStderr collapses overruns and bounds the rest', () => {
   assert.strictEqual(describeStderr(''), '');
   assert.strictEqual(describeStderr('sox FAIL a\n\nsox FAIL b\n'), 'sox FAIL a | sox FAIL b');

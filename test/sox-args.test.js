@@ -6,7 +6,7 @@
 const assert = require('assert');
 const { execFileSync } = require('child_process');
 const {
-  normalizeBufferBytes,
+  normalizeSetting,
   resolveSoxBufferConfig,
   soxHelpSupportsInputBuffer,
   probeSoxInputBuffer,
@@ -60,6 +60,24 @@ test('Stage A ring: legacy soxBufferBytes can raise it but never shrink it', () 
   assert.strictEqual(ring({ soxBufferBytes: 262144 }), 262144);
 });
 
+test('Stage A ring scales with the channel count, so few channels are not bursty', () => {
+  const ring = (channels, config = {}) => resolveSoxBufferConfig(config, { channels }).inputRingBytes;
+  assert.deepStrictEqual([1, 2, 8, 16, 18, 32].map((n) => ring(n)), [8192, 16384, 65536, 131072, 131072, 131072]);
+  for (const unknown of [undefined, null, 0, NaN]) assert.strictEqual(ring(unknown), 131072);
+  // Flush interval and ring time at 44.1 kHz, 32-bit, for up to 18 channels.
+  for (let n = 1; n <= 18; n++) {
+    const flushMs = (ring(n) / (n * 4 * 44100)) * 1000;
+    assert.ok(flushMs > 40 && flushMs < 50, `${n} ch flushes every ${flushMs}ms`);
+    assert.ok(flushMs * 4 >= 160, `${n} ch ring holds ${flushMs * 4}ms`);
+  }
+  // Configured values behave as they do for a wide device.
+  assert.strictEqual(ring(1, { soxInputRingBytes: 131072 }), 131072);
+  assert.strictEqual(ring(18, { soxInputRingBytes: 8192 }), 8192);
+  assert.strictEqual(ring(1, { soxBufferBytes: 32768 }), 32768);
+  assert.strictEqual(ring(18, { soxBufferBytes: 32768 }), 131072);
+  assert.strictEqual(ring(1, { soxBufferBytes: 0 }), 0);
+});
+
 test('Stage B buffer follows soxOutputBufferBytes only, never soxBufferBytes', () => {
   const out = (config) => resolveSoxBufferConfig(config).outputBufferBytes;
   assert.strictEqual(out({ soxBufferBytes: 131072 }), 4096);
@@ -84,16 +102,17 @@ test('0 omits --buffer on the stage that key controls', () => {
 test('invalid and null values fall back to the defaults; tiny values are clamped up', () => {
   const defaults = { inputRingBytes: 131072, outputBufferBytes: 4096, inputBufferBytes: 0 };
   assert.deepStrictEqual(resolveSoxBufferConfig(null), defaults);
-  for (const bad of [null, 'nope', -1]) {
+  for (const bad of [null, 'nope', -1, '', '  ', false, true, [], {}, NaN]) {
     assert.deepStrictEqual(resolveSoxBufferConfig({
       soxBufferBytes: bad, soxInputRingBytes: bad, soxOutputBufferBytes: bad, soxInputBufferBytes: bad,
-    }), defaults, String(bad));
+    }), defaults, JSON.stringify(bad));
   }
   // An unusable new key must not mask a usable legacy one.
   assert.strictEqual(resolveSoxBufferConfig({ soxInputRingBytes: 'nope', soxBufferBytes: 262144 }).inputRingBytes, 262144);
   const tiny = resolveSoxBufferConfig({ soxInputRingBytes: 17, soxOutputBufferBytes: 17, soxInputBufferBytes: 100 });
   assert.deepStrictEqual(tiny, { inputRingBytes: 1024, outputBufferBytes: 1024, inputBufferBytes: 16384 });
-  assert.strictEqual(normalizeBufferBytes(8192.9, 8192, 1024), 8192);
+  assert.strictEqual(normalizeSetting(8192.9, 8192, 1024), 8192);
+  assert.strictEqual(normalizeSetting('8192', 1, 1024), 8192, 'numeric strings are fine');
 });
 
 test('--input-buffer is opt-in and only ever reaches Stage B', () => {

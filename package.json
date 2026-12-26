@@ -8,7 +8,7 @@
   },
   "scripts": {
     "start": "node daemon.js",
-    "test": "node test/capture-guard.test.js && node test/sox-args.test.js && node test/capture-supervisor.test.js && node test/sox-pipeline.test.js && node test/daemon.test.js"
+    "test": "node test/parse-audio-devices.test.js && node test/capture-guard.test.js && node test/sox-args.test.js && node test/capture-supervisor.test.js && node test/sox-pipeline.test.js && node test/daemon.test.js"
   },
   "dependencies": {
     "node-record-lpcm16": "^1.0.1",

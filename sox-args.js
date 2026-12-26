@@ -14,36 +14,52 @@
 // So capture is two sox processes joined by a pipe (see sox-pipeline.js):
 //   Stage A  coreaudio -> native-format .sox pipe, large --buffer (the ring)
 //   Stage B  .sox pipe -> remix/resample -> 16 kHz 16-bit mono, small --buffer
-// Stage A's own bursts are short because its output is wide: 131072 bytes is
-// ~41 ms at 18 ch / 44.1 kHz / 32-bit. A mono device flushes every ~0.7 s; its
-// ring is correspondingly longer, so lower soxInputRingBytes there if needed.
+// Stage A writes to the pipe in --buffer sized blocks too, so its buffer scales
+// with the device's channel count to keep those ~45 ms apart; the ring is always
+// four of them.
 //
 // The .sox header carries channels, rate and depth, so Stage B needs no format
-// flags. Its length field is "unspecified" on a pipe, so Stage B reads to EOF.
+// flags. Its length field is "unspecified" for a live stream, so Stage B reads to
+// EOF, provided its input is a real FIFO (see sox-pipeline.js).
 //
 // `-q` turns off the progress meter, which otherwise floods stderr. Warnings
 // and errors are governed by -V and still print.
 
 const { spawnSync } = require('child_process');
 
-// ~165 ms of coreaudio ring at 18 ch / 44.1 kHz / 32-bit.
+// At 18 ch / 44.1 kHz / 32-bit: a block every ~41 ms and a ~165 ms ring. This is
+// the largest size that has been run on hardware, so it is also the default's
+// ceiling, and the fallback when the channel count is unknown.
 const DEFAULT_SOX_INPUT_RING_BYTES = 131072;
+// 2048 frames of 32-bit samples: ~46 ms at 44.1 kHz, with a ~186 ms ring.
+const RING_BYTES_PER_CHANNEL = 8192;
 // ~128 ms of 16 kHz 16-bit mono per stdout write.
 const DEFAULT_SOX_OUTPUT_BUFFER_BYTES = 4096;
 // Sox itself rejects a buffer <= 16.
 const MIN_SOX_BUFFER_BYTES = 1024;
 const MIN_SOX_INPUT_BUFFER_BYTES = 16384;
 
-function normalizeBufferBytes(value, fallback, floor) {
-  if (value == null) return fallback;
-  const n = Number(value);
+/**
+ * A non-negative config number: 0 is kept (it means "off"), anything else is
+ * raised to `floor`. Values that aren't numbers use the fallback; in particular
+ * '' and false must not turn into 0.
+ */
+function normalizeSetting(value, fallback, floor) {
+  const isNumeric = typeof value === 'number' || (typeof value === 'string' && value.trim() !== '');
+  const n = isNumeric ? Number(value) : NaN;
   if (!Number.isFinite(n) || n < 0) return fallback;
-  if (n === 0) return 0; // explicit opt-out — omit the flag, sox default
+  if (n === 0) return 0;
   return Math.max(floor, Math.floor(n));
 }
 
+function defaultRingBytes(channels) {
+  if (!(channels > 0)) return DEFAULT_SOX_INPUT_RING_BYTES;
+  return Math.min(channels * RING_BYTES_PER_CHANNEL, DEFAULT_SOX_INPUT_RING_BYTES);
+}
+
 /**
- * Stage A ring:   soxInputRingBytes if valid, else max(soxBufferBytes, 131072).
+ * Stage A ring:   soxInputRingBytes if valid, else the larger of soxBufferBytes
+ *                 and the default for the device's channel count.
  * Stage B output: soxOutputBufferBytes if valid, else 4096.
  *
  * soxBufferBytes predates the split, when a small value was the only way to get
@@ -53,18 +69,19 @@ function normalizeBufferBytes(value, fallback, floor) {
  *
  * 0 always means "omit the flag" (sox then uses 8192), legacy key included.
  */
-function resolveSoxBufferConfig(config = {}) {
+function resolveSoxBufferConfig(config = {}, { channels } = {}) {
   const src = config || {};
-  const legacy = normalizeBufferBytes(src.soxBufferBytes, DEFAULT_SOX_INPUT_RING_BYTES, MIN_SOX_BUFFER_BYTES);
-  const ringFallback = legacy === 0 ? 0 : Math.max(legacy, DEFAULT_SOX_INPUT_RING_BYTES);
+  const defaultRing = defaultRingBytes(channels);
+  const legacy = normalizeSetting(src.soxBufferBytes, defaultRing, MIN_SOX_BUFFER_BYTES);
+  const ringFallback = legacy === 0 ? 0 : Math.max(legacy, defaultRing);
   return {
-    inputRingBytes: normalizeBufferBytes(src.soxInputRingBytes, ringFallback, MIN_SOX_BUFFER_BYTES),
-    outputBufferBytes: normalizeBufferBytes(
+    inputRingBytes: normalizeSetting(src.soxInputRingBytes, ringFallback, MIN_SOX_BUFFER_BYTES),
+    outputBufferBytes: normalizeSetting(
       src.soxOutputBufferBytes, DEFAULT_SOX_OUTPUT_BUFFER_BYTES, MIN_SOX_BUFFER_BYTES,
     ),
     // Off by default: it only batches Stage B's pipe reads, and a pipe read
     // returns whatever is there, so it adds neither safety nor smoothness.
-    inputBufferBytes: normalizeBufferBytes(
+    inputBufferBytes: normalizeSetting(
       src.soxInputBufferBytes, 0, MIN_SOX_INPUT_BUFFER_BYTES,
     ),
   };
@@ -213,7 +230,7 @@ function createChunkGapTracker({
 }
 
 module.exports = {
-  normalizeBufferBytes,
+  normalizeSetting,
   resolveSoxBufferConfig,
   soxHelpSupportsInputBuffer,
   probeSoxInputBuffer,
