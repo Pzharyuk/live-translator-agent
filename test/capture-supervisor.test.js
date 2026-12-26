@@ -211,6 +211,29 @@ test('stderr in the give-up report is bounded and keeps the newest text', () => 
   assert.ok(info.stderr.endsWith('sox FAIL the real error'));
 });
 
+test('a sox that outlives a stream error cannot touch its replacement', () => {
+  const s = setup({ maxRetries: 1 });
+  s.sup.start(() => {
+    const c = s.spawnCapture();
+    c.process.kill = () => true; // ignores the kill: exit arrives much later
+    return c;
+  });
+  const old = s.last();
+  old.stdout.emit('error', new Error('EPIPE'));
+  s.clock.advance(500);
+  assert.strictEqual(s.spawned.length, 2);
+  old.stderr.emit('data', Buffer.from('stale noise'));
+  old.stdout.emit('data', Buffer.from('stale audio'));
+  old.stdout.emit('error', new Error('stale'));
+  old.die(2);
+  assert.deepStrictEqual(s.clock.pendingDelays(), [], 'no extra restart');
+  assert.strictEqual(s.gaveUp.length, 0, 'stale events did not use up the budget');
+  assert.deepStrictEqual(s.data, []);
+  s.last().stderr.emit('data', Buffer.from('new error'));
+  s.last().die(2);
+  assert.strictEqual(s.gaveUp[0].stderr, 'new error');
+});
+
 test('appendTail caps a single oversized chunk', () => {
   assert.strictEqual(appendTail('ab', 'cdefgh', 4), 'efgh');
   assert.strictEqual(appendTail('ab', 'c', 4), 'abc');

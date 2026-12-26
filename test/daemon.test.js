@@ -67,9 +67,15 @@ console.warn = () => {};
 console.error = () => {};
 const out = (line) => process.stdout.write(`${line}\n`);
 
+// The supervisor picks up setTimeout when daemon.js loads; this lets one test
+// shrink the backoff so it can exhaust every retry.
+const realSetTimeout = global.setTimeout;
+let timeScale = 1;
+global.setTimeout = (fn, ms, ...args) => realSetTimeout(fn, ms * timeScale, ...args);
+
 require('../daemon');
 
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const wait = (ms) => new Promise((r) => realSetTimeout(r, ms));
 const alive = () => children.filter((c) => c.exitCode === null && c.signalCode === null);
 const errorsSent = () => sent.filter(([e]) => e === 'audio_stream_error');
 const onAir = () => serverSend('broadcast_status', { active: true, source: 'remote' });
@@ -142,6 +148,26 @@ test('device switch while streaming does not trigger a restart of the old captur
   assert.strictEqual(children.length, before + 1);
   assert.strictEqual(alive().length, 1);
   assert.strictEqual(errorsSent().length, 0);
+  offAir();
+});
+
+test('after giving up, one error is sent and the next broadcast_status starts a fresh capture', async () => {
+  freshBroadcast();
+  timeScale = 0.001;
+  for (let i = 0; i < 9; i++) {
+    alive()[0].die(2);
+    await wait(30);
+  }
+  timeScale = 1;
+  assert.strictEqual(alive().length, 0);
+  assert.strictEqual(errorsSent().length, 1);
+  assert.match(errorsSent()[0][1].message, /gave up after 8 restart attempts/);
+  const before = children.length;
+  onAir(); // no "off" in between
+  assert.strictEqual(children.length, before + 1);
+  alive()[0].die(0); // and it has a full retry budget again
+  await pastRestart();
+  assert.strictEqual(alive().length, 1);
   offAir();
 });
 
