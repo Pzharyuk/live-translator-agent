@@ -5,7 +5,7 @@
 const assert = require('assert');
 const { EventEmitter } = require('events');
 const { createCaptureGuard } = require('../capture-guard');
-const { createCaptureSupervisor, appendTail } = require('../capture-supervisor');
+const { createCaptureSupervisor, appendTail, describeStderr } = require('../capture-supervisor');
 
 function fakeCapture() {
   const proc = new EventEmitter();
@@ -23,6 +23,40 @@ function fakeCapture() {
   proc.kill = (sig) => { die(null, sig); return true; };
   return { process: proc, stream: () => stdout, stderr, stdout, die, stop: () => proc.kill('SIGTERM') };
 }
+
+// Two stages, as sox-pipeline.js returns. 'exit' and 'close' are separate steps
+// because in real life stderr can still arrive between them.
+function fakeTwoStage() {
+  const make = (name) => {
+    const process = new EventEmitter();
+    Object.assign(process, { exitCode: null, signalCode: null, signals: [] });
+    const stage = { name, process, stderr: new EventEmitter() };
+    stage.exit = (code, signal = null) => {
+      if (process.exitCode !== null || process.signalCode !== null) return;
+      Object.assign(process, { exitCode: code, signalCode: signal });
+      process.emit('exit', code, signal);
+    };
+    stage.close = () => process.emit('close', process.exitCode, process.signalCode);
+    stage.die = (code, signal) => { stage.exit(code, signal); stage.close(); };
+    process.kill = (sig) => { process.signals.push(sig); stage.die(null, sig); return true; };
+    return stage;
+  };
+  const stdout = new EventEmitter();
+  const cap = { stages: [make('stage A'), make('stage B')], stream: () => stdout, stdout, stops: 0 };
+  cap.stop = () => { cap.stops += 1; };
+  [cap.a, cap.b] = cap.stages;
+  return cap;
+}
+
+function setupTwoStage(opts = {}) {
+  const logs = [];
+  const guard = createCaptureGuard();
+  const s = setup({ guard, log: (line) => logs.push(line), ...opts });
+  const caps = [];
+  s.sup.start(() => { const c = fakeTwoStage(); caps.push(c); return c; });
+  return { ...s, guard, logs, caps, lastCap: () => caps[caps.length - 1] };
+}
+const isDead = (stage) => stage.process.exitCode !== null || stage.process.signalCode !== null;
 
 // Manual clock so backoff is tested without sleeping.
 function fakeClock() {
@@ -232,6 +266,102 @@ test('a sox that outlives a stream error cannot touch its replacement', () => {
   s.last().stderr.emit('data', Buffer.from('new error'));
   s.last().die(2);
   assert.strictEqual(s.gaveUp[0].stderr, 'new error');
+});
+
+for (const [dies, survives] of [['a', 'b'], ['b', 'a']]) {
+  test(`two-stage: stage ${dies.toUpperCase()} exiting kills the sibling at once and schedules one restart`, () => {
+    const s = setupTwoStage();
+    const cap = s.lastCap();
+    assert.strictEqual(s.guard.size, 2, 'both stages registered with the guard');
+    cap[dies].exit(0);
+    assert.ok(isDead(cap[survives]), 'sibling killed on exit, before close');
+    assert.ok(cap.stops > 0, 'inter-stage pipe torn down');
+    cap[dies].close();
+    assert.deepStrictEqual(s.clock.pendingDelays(), [500], 'one failure, one restart');
+    assert.strictEqual(s.guard.size, 0);
+    s.clock.advance(500);
+    assert.strictEqual(s.caps.length, 2);
+    assert.match(s.logs[0], /restart 1\/8/);
+    assert.strictEqual(s.logs.length, 1);
+  });
+}
+
+test('two-stage: a stage that fails to spawn takes its sibling down, one restart', () => {
+  const s = setupTwoStage();
+  const { a, b } = s.lastCap();
+  a.process.emit('error', new Error('spawn ENOENT'));
+  a.process.emit('close', -2, null);
+  assert.ok(isDead(b));
+  assert.deepStrictEqual(s.clock.pendingDelays(), [500]);
+  assert.match(s.logs[0], /stage A: spawn ENOENT/);
+});
+
+test('two-stage: stop() kills both stages and never restarts', () => {
+  const s = setupTwoStage();
+  const { a, b } = s.lastCap();
+  s.sup.stop();
+  assert.ok(isDead(a) && isDead(b));
+  assert.deepStrictEqual(s.clock.pendingDelays(), []);
+});
+
+test('two-stage: stop() between a stage exiting and closing cancels the restart', () => {
+  const s = setupTwoStage();
+  const { a } = s.lastCap();
+  a.exit(0);
+  s.sup.stop();
+  a.close();
+  assert.deepStrictEqual(s.clock.pendingDelays(), []);
+  assert.strictEqual(s.logs.length, 0);
+});
+
+test('two-stage: overruns are counted and pinned on the stage that failed', () => {
+  const s = setupTwoStage();
+  const { a, b } = s.lastCap();
+  const line = 'sox WARN coreaudio: coreaudio: unhandled buffer overrun.  Data discarded.\n';
+  a.stderr.emit('data', Buffer.from(line + line.slice(0, 30)));
+  a.stderr.emit('data', Buffer.from(line.slice(30)));
+  a.exit(0);
+  a.stderr.emit('data', Buffer.from(line)); // stderr can trail the exit
+  b.stderr.emit('data', Buffer.from("sox FAIL formats: can't read input")); // fallout, not the cause
+  a.close();
+  assert.match(s.logs[0], /stage A exited \(code=0 signal=null\): coreaudio: unhandled buffer overrun x3$/);
+});
+
+test('two-stage: overruns on a surviving capture stage are reported when stage B fails', () => {
+  const s = setupTwoStage();
+  const { a, b } = s.lastCap();
+  a.stderr.emit('data', Buffer.from('sox WARN coreaudio: coreaudio: unhandled buffer overrun.  Data discarded.\n'));
+  b.stderr.emit('data', Buffer.from('sox FAIL rate: broken\n'));
+  b.die(2);
+  assert.match(s.logs[0], /stage B exited \(code=2 signal=null\): sox FAIL rate: broken; stage A: coreaudio: unhandled buffer overrun x1$/);
+});
+
+test('two-stage: stderr is capped per stage, so a noisy stage cannot evict the other', () => {
+  const s = setupTwoStage({ maxRetries: 0 });
+  const { a, b } = s.lastCap();
+  a.stderr.emit('data', Buffer.from('sox FAIL the real error'));
+  for (let i = 0; i < 2000; i++) b.stderr.emit('data', Buffer.from('noise noise noise '));
+  a.die(2);
+  const [info] = s.gaveUp;
+  assert.strictEqual(info.stage, 'stage A');
+  assert.strictEqual(info.stderr, 'sox FAIL the real error', 'only the failed stage\'s stderr');
+  assert.match(info.error.message, /the real error/);
+  assert.ok(info.error.message.length < 1500, `message ${info.error.message.length}`);
+});
+
+test('single process: overruns surface even when newer stderr would push them out of the log line', () => {
+  const logs = [];
+  const s = setup({ log: (line) => logs.push(line) });
+  s.sup.start(s.spawnCapture);
+  s.last().stderr.emit('data', Buffer.from(`sox WARN coreaudio: unhandled buffer overrun\n${'x'.repeat(1000)}`));
+  s.last().die(2);
+  assert.match(logs[0], /unhandled buffer overrun x1/);
+});
+
+test('describeStderr collapses overruns and bounds the rest', () => {
+  assert.strictEqual(describeStderr(''), '');
+  assert.strictEqual(describeStderr('sox FAIL a\n\nsox FAIL b\n'), 'sox FAIL a | sox FAIL b');
+  assert.ok(describeStderr('y'.repeat(4096)).length <= 500);
 });
 
 test('appendTail caps a single oversized chunk', () => {

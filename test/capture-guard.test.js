@@ -105,6 +105,32 @@ test('a child that failed to spawn (close, no exit) is untracked', () => {
   assert.strictEqual(g.size, 0);
 });
 
+test('repeated forceKill on a dying child sends one SIGTERM and still escalates', (done) => {
+  const g = createCaptureGuard({ killDelayMs: 20 });
+  const c = fakeChild({ ignoreSigterm: true });
+  g.register(c);
+  g.forceKill(c);
+  g.forceKill(c);
+  g.sweep(null);
+  assert.deepStrictEqual(c.signalsReceived, ['SIGTERM']);
+  setTimeout(() => {
+    assert.deepStrictEqual(c.signalsReceived, ['SIGTERM', 'SIGKILL']);
+    done();
+  }, 40);
+});
+
+test('killAllNow SIGKILLs every live child without waiting', () => {
+  const g = createCaptureGuard();
+  const a = fakeChild({ ignoreSigterm: true });
+  const b = fakeChild();
+  g.register(a); g.register(b);
+  g.forceKill(a); // SIGTERM ignored, escalation still pending
+  g.killAllNow();
+  assert.deepStrictEqual(a.signalsReceived, ['SIGTERM', 'SIGKILL']);
+  assert.deepStrictEqual(b.signalsReceived, ['SIGKILL']);
+  assert.strictEqual(g.size, 0);
+});
+
 // runner
 (async () => {
   let pass = 0, fail = 0;
