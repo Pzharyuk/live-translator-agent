@@ -63,6 +63,7 @@ const report = () => JSON.stringify({
   }],
 });
 let syncEnumerations = 0;
+let startupEnumerationFails = false;
 // refresh_devices calls waiting for system_profiler to answer.
 const refreshes = [];
 
@@ -77,6 +78,7 @@ Module._load = function load(request, ...rest) {
       execFileSync: (cmd, ...rest) => {
         if (cmd.endsWith('mkfifo')) return realChildProcess.execFileSync(cmd, ...rest);
         syncEnumerations += 1;
+        if (startupEnumerationFails) throw new Error('spawnSync system_profiler ETIMEDOUT');
         return report();
       },
       execFile: (cmd, args, options, cb) => { refreshes.push({ cmd, options, cb }); },
@@ -425,6 +427,131 @@ test('process exit SIGKILLs a stage that is ignoring SIGTERM', async () => {
   assert.deepStrictEqual(alive(), [a]);
   process.emit('exit', 0); // what process.exit() does, without leaving the test
   assert.strictEqual(alive().length, 0);
+});
+
+test('a second device loss in the same broadcast is reported too', async () => {
+  inputDevices = [{ id: 'a', name: 'Box A' }, { id: 'b', name: 'Box B' }];
+  const refresh = async () => {
+    serverSend('refresh_devices');
+    refreshes.shift().cb(null, report());
+    await wait(5);
+  };
+  await refresh();
+  serverSend('select_device', { id: 'a' });
+  freshBroadcast();
+  inputDevices = [{ id: 'b', name: 'Box B' }];
+  await refresh();
+  serverSend('select_device', { id: 'b' });
+  assert.strictEqual(alive().length, 2);
+  inputDevices = [{ id: 'c', name: 'Box C' }];
+  await refresh();
+  assert.strictEqual(alive().length, 0);
+  assert.deepStrictEqual(errorsSent().map(([, p]) => p.deviceId), ['a', 'b']);
+  serverSend('select_device', { id: 'c' });
+  offAir();
+});
+
+async function giveUp() {
+  timeScale = 0.001;
+  while (alive().length) {
+    alive()[0].die(2);
+    await wait(30);
+  }
+  timeScale = 1;
+}
+
+test('selecting the same device again after giving up restarts capture', async () => {
+  freshBroadcast();
+  await giveUp();
+  assert.match(errorsSent()[0][1].message, /refresh the device list or select the device again/i);
+  serverSend('select_device', { id: 'c' });
+  assert.strictEqual(alive().length, 2);
+  assert.ok(stageA().args.includes('Box C'));
+  const running = alive();
+  serverSend('select_device', { id: 'c' });
+  assert.deepStrictEqual(alive(), running, 'no effect on a running capture');
+  offAir();
+  serverSend('select_device', { id: 'c' });
+  assert.strictEqual(alive().length, 0, 'no effect off air');
+});
+
+// --- startup. Each of these replaces the running agent with a new one.
+function startAgent({ platform = 'darwin' } = {}) {
+  offAir();
+  socket.removeAllListeners();
+  refreshes.length = 0;
+  sent.length = 0;
+  inputDevices = [{ id: 'a', name: 'Box A' }];
+  Object.defineProperty(process, 'platform', { value: platform });
+  startupEnumerationFails = true;
+  timeScale = 0.01; // retries after 10ms, 20ms, ...
+  delete require.cache[require.resolve('../daemon')];
+  require('../daemon');
+  startupEnumerationFails = false;
+  serverSend('connect');
+}
+const registrations = () => sent.filter(([e]) => e === 'register_audio_source').map(([, p]) => p);
+
+test('a failed startup enumeration is retried in the background, then registered', async () => {
+  startAgent();
+  onAir();
+  assert.deepStrictEqual(registrations().map((r) => r.devices), [[]]);
+  assert.strictEqual(refreshes.length, 0, 'not retried synchronously');
+  await wait(40);
+  assert.strictEqual(refreshes.length, 1);
+  refreshes.shift().cb(new Error('timed out'), '');
+  await wait(60);
+  assert.strictEqual(refreshes.length, 1, 'retried after another failure');
+  assert.strictEqual(registrations().length, 1, 'nothing new to register yet');
+  refreshes.shift().cb(null, report());
+  await wait(60);
+  assert.deepStrictEqual(registrations()[1].devices, [{ id: 'a', name: 'Box A' }]);
+  assert.strictEqual(refreshes.length, 0, 'no more retries');
+  // The server answers with the device it has saved for this agent.
+  serverSend('select_device', { id: 'a' });
+  assert.ok(stageA().args.includes('Box A'));
+  assert.strictEqual(alive().length, 2, 'the default recorder was replaced');
+  offAir();
+});
+
+test('a manual refresh that succeeds ends the startup retries', async () => {
+  startAgent();
+  serverSend('refresh_devices');
+  refreshes.shift().cb(null, report());
+  await wait(60);
+  assert.strictEqual(refreshes.length, 0);
+  assert.strictEqual(registrations().length, 2);
+});
+
+test('off macOS there is no system_profiler to retry; the default device is used', async () => {
+  startAgent({ platform: 'linux' });
+  onAir();
+  await wait(60);
+  assert.strictEqual(refreshes.length, 0);
+  assert.strictEqual(alive().length, 1);
+  offAir();
+});
+
+test('a default recorder failure with a stderr reason is not reported as a mic permission problem', async () => {
+  startAgent();
+  onAir();
+  timeScale = 0.001;
+  for (let i = 0; i < 9; i++) {
+    const [rec] = alive();
+    rec.stderr.emit('data', Buffer.from('sox FAIL formats: no such device\n'));
+    rec.die(2);
+    await wait(30);
+  }
+  const { message } = errorsSent()[0][1];
+  assert.match(message, /no such device/);
+  assert.doesNotMatch(message, /permission/i);
+
+  // Silent failures still get the hint.
+  sent.length = 0;
+  onAir();
+  await giveUp();
+  assert.match(errorsSent()[0][1].message, /permission/i);
+  offAir();
 });
 
 (async () => {

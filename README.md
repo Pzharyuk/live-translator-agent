@@ -133,7 +133,7 @@ launchctl list | grep live-translator      # raw launchctl
 | `soxOutputBufferBytes` | `4096` | `--buffer` of Stage B, which sizes each PCM write to the agent: 4096 bytes is 128 ms. Larger values make delivery burstier. Values below 1024 are clamped up; `0` omits the flag. |
 | `soxBufferBytes` | _(unset)_ | Older single-process setting, still honored for Stage A only: it can raise the ring above its default but not lower it, except that `0` still omits the flag. Ignored when `soxInputRingBytes` is set. Safe to remove. |
 | `soxInputBufferBytes` | _(unset)_ | Optional `--input-buffer` for Stage B's pipe reads. Rarely useful, and it does **not** affect the coreaudio ring. Values below 16384 are clamped up. If `sox -h` doesn't list the flag, the agent logs a warning and ignores this key. |
-| `captureStallTimeoutMs` | `5000` | Restart capture after this many milliseconds without any audio data, for example when a USB interface is unplugged. A quiet room is not a stall. Values below 1000 are clamped up; `0` disables the check. Keep it longer than the gap between audio blocks if you raise the buffer sizes a lot. |
+| `captureStallTimeoutMs` | `5000` | Restart capture after this many milliseconds without any audio data, for example when a USB interface is unplugged. A quiet room is not a stall. Values below 1000 are clamped up, and values above 2147483647 down; `0` disables the check. Keep it longer than the gap between audio blocks if you raise the buffer sizes a lot. |
 | `soxChunkStats` | `false` | When true, log the inter-arrival time of Stage B's output once a minute (`p50` / `p95` / `max`, plus `bytesP50`). Env `SOX_CHUNK_STATS=1` turns it on and `SOX_CHUNK_STATS=0` turns it off; the env var wins over this key. Off by default. |
 
 Numeric settings that are empty, negative or not a number are ignored and the default is used.
@@ -171,13 +171,15 @@ The default device, and every non-macOS install, still use a single sox process 
 
 ## Automatic capture restart
 
-If sox exits on its own during a broadcast, the agent restarts it after 500 ms, doubling up to 5 s, for at most 8 attempts (about 27 s). A capture that delivers audio for 30 s earns a fresh set of attempts. The server receives `audio_stream_error` only when all attempts fail; earlier failures appear only in the agent log as `Capture failed ... restart N/8`. Stopping the broadcast, switching device or disconnecting cancels a pending restart.
+If sox exits on its own during a broadcast, the agent restarts it after 500 ms, doubling up to 5 s, for at most 8 attempts (about 27 s). A capture that delivers audio for 30 s earns a fresh set of attempts. The server receives `audio_stream_error` only when all attempts fail; earlier failures appear only in the agent log as `Capture failed ... restart N/8`. After that, refreshing the device list or selecting the same device again during the broadcast starts a new round of attempts. Stopping the broadcast, switching device or disconnecting cancels a pending restart.
 
 The two stages succeed or fail together: if either exits, the other is killed straight away and the pair counts as one failure. The log says which stage went first and why, for example `Stage A (coreaudio) exited (code=0 signal=null): coreaudio: unhandled buffer overrun x3`.
 
 Refreshing the device list from the admin UI runs in the background and does not interrupt capture. If it fails, times out or returns unusable output, the previous list is kept.
 
 If a refresh shows that the selected device is gone, capture stops and the server gets an `audio_stream_error`. The agent then captures nothing until a device is selected again; it does not switch to the default device, which could put the wrong microphone on air. Selecting a device during a broadcast starts capture on it straight away. An agent that never had a device selected uses the default device as before.
+
+If macOS doesn't return a device list when the agent starts, the agent keeps retrying in the background (after 1 s, doubling up to once a minute) and registers again once it has one, so the server can restore the saved device. Until then a broadcast uses the default device.
 
 A capture that stops delivering audio without exiting is restarted the same way after `captureStallTimeoutMs`.
 

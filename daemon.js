@@ -195,13 +195,16 @@ function parseDevices(raw) {
   return found;
 }
 
-/** Startup only: nothing is streaming yet, and registration needs the list. */
+/**
+ * Startup only: nothing is streaming yet, and registration needs the list.
+ * Returns null when the list could not be read, as opposed to being empty.
+ */
 function enumerateDevicesSync() {
   try {
     return parseDevices(execFileSync(...DEVICE_QUERY));
   } catch (err) {
     console.error(`[Agent] Device enumeration failed: ${err.message}`);
-    return [];
+    return null;
   }
 }
 
@@ -215,7 +218,10 @@ function enumerateDevices() {
   }).then(parseDevices);
 }
 
-let devices = enumerateDevicesSync();
+const startupDevices = enumerateDevicesSync();
+let devices = startupDevices ?? [];
+let deviceListKnown = startupDevices !== null;
+let refreshInFlight = false;
 let selectedDevice = null;
 // The selected device ({ id, name }) after it disappeared, until another one is
 // selected. Without a selection the agent normally records the default device;
@@ -224,7 +230,21 @@ let lostDevice = null;
 let lostDeviceReported = false;
 // Whether the server currently wants audio from us, streaming or not.
 let remoteBroadcastActive = false;
-let refreshInFlight = false;
+
+// Without a device list the server can't restore the device it has saved for this
+// agent, so broadcasts would stay on the default mic. macOS only: elsewhere there
+// is no system_profiler, and the default device is the intended one.
+if (!deviceListKnown && process.platform === 'darwin') retryStartupEnumeration();
+
+function retryStartupEnumeration(delayMs = 1000) {
+  setTimeout(async () => {
+    if (!deviceListKnown && !refreshInFlight && await updateDevices()) {
+      // The server replies with the saved device, or registration waits for 'connect'.
+      if (socket.connected) registerAudioSource();
+    }
+    if (!deviceListKnown) retryStartupEnumeration(Math.min(delayMs * 2, 60000));
+  }, delayMs);
+}
 
 const DEVICE_ID = 'mac-daemon-mic';
 // 2048 int16 samples × 2 bytes = 4096 bytes = 128 ms at 16 kHz. Matches Stage B's
@@ -345,34 +365,31 @@ socket.on('select_device', (data) => {
     socket.emit('audio_stream_error', { deviceId: id, message: 'device not available on this agent' });
     return;
   }
-  if (id === selectedDevice) return;
+  // Selecting the current device again is a retry if its capture has given up.
+  if (id === selectedDevice && (isStreaming || !remoteBroadcastActive)) return;
 
   console.log(`[Agent] Switching selected device ${selectedDevice ?? 'none'} → ${id}`);
   stopStreaming();
   selectedDevice = id;
   lostDevice = null;
+  lostDeviceReported = false;
   // Not just when we were streaming: after a loss, this is what the broadcast
   // has been waiting for.
   if (remoteBroadcastActive) startStreaming();
 });
 
-socket.on('refresh_devices', async () => {
-  if (refreshInFlight) {
-    console.log('[Agent] refresh_devices already in flight — ignoring');
-    return;
-  }
+/**
+ * Re-read the device list without blocking, and stop capture if the selected
+ * device is gone. Resolves to false, changing nothing, if the list can't be read.
+ */
+async function updateDevices() {
   refreshInFlight = true;
   try {
-    console.log('[Agent] Re-enumerating devices on admin request');
     const previous = devices;
-    try {
-      devices = await enumerateDevices();
-    } catch (err) {
-      // This says nothing about the devices, so it must not end a broadcast.
-      console.error(`[Agent] Device enumeration failed, keeping the previous list: ${err.message}`);
-    }
+    devices = await enumerateDevices();
+    deviceListKnown = true;
     // Everything below sees the state as of now, not as of the request: the
-    // device, the stream and the connection can all have changed meanwhile.
+    // device and the stream can both have changed meanwhile.
     if (selectedDevice && !devices.some((d) => d.id === selectedDevice)) {
       console.log(`[Agent] Previously selected device ${selectedDevice} is gone — clearing selection`);
       lostDevice = previous.find((d) => d.id === selectedDevice) ?? { id: selectedDevice, name: selectedDevice };
@@ -380,12 +397,27 @@ socket.on('refresh_devices', async () => {
       stopStreaming();
       if (remoteBroadcastActive) reportLostDevice();
     }
-    // When disconnected, the 'connect' handler registers with the new list;
-    // emitting here would queue a duplicate.
-    if (socket.connected) registerAudioSource();
+    return true;
+  } catch (err) {
+    // This says nothing about the devices, so it must not end a broadcast.
+    console.error(`[Agent] Device enumeration failed, keeping the previous list: ${err.message}`);
+    return false;
   } finally {
     refreshInFlight = false;
   }
+}
+
+socket.on('refresh_devices', async () => {
+  if (refreshInFlight) {
+    console.log('[Agent] refresh_devices already in flight — ignoring');
+    return;
+  }
+  console.log('[Agent] Re-enumerating devices on admin request');
+  await updateDevices();
+  // Even after a failure, so the admin gets an answer. When disconnected, the
+  // 'connect' handler registers with the new list; emitting here would queue a
+  // duplicate.
+  if (socket.connected) registerAudioSource();
 });
 
 // ---------------------------------------------------------------------------
@@ -420,9 +452,9 @@ function diagnoseStreamError(err, msSinceStart, bytesReceived, stderrBuf, stage)
     ].join(' ');
   }
   // Fall back to the heuristic: fast empty-stderr exit on macOS most
-  // often means TCC (the silent-kill pattern). Only Stage A opens the device,
-  // and if it said why it failed, believe it.
-  const couldBeTcc = !stage || (stage === CAPTURE_STAGE && !stderr.trim());
+  // often means TCC (the silent-kill pattern). If sox said why it failed,
+  // believe it. Of the two stages, only Stage A opens the device.
+  const couldBeTcc = !stderr.trim() && (!stage || stage === CAPTURE_STAGE);
   const looksLikeTccDenial =
     process.platform === 'darwin' &&
     couldBeTcc &&
@@ -533,7 +565,7 @@ function emitStreamError({ error, msSinceStart, bytesReceived, stderr, attempts,
   stopChunkGapTracker();
   isStreaming = false;
   const diagnosis = diagnoseStreamError(error, msSinceStart, bytesReceived, stderr, stage);
-  const message = `${diagnosis} (gave up after ${attempts} restart attempts)`;
+  const message = `${diagnosis} (gave up after ${attempts} restart attempts; to try again, refresh the device list or select the device again)`;
   console.error(`[Agent] Audio stream error: ${message} (stderr="${stderr.slice(-200).trim()}", bytes=${bytesReceived}, ms=${msSinceStart})`);
   socket.emit('audio_stream_error', {
     deviceId: selectedDevice ?? '',
