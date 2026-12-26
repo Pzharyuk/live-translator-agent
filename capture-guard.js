@@ -9,7 +9,7 @@
  * duplicating transcripts.
  *
  * This guard provides:
- *   - register(child): track a spawned capture; auto-untracked on its exit.
+ *   - register(child): track a spawned capture; auto-untracked on exit/close.
  *   - forceKill(child): SIGTERM, then SIGKILL after killDelayMs if it lingers.
  *   - sweep(except):    force-kill every tracked child except `except`
  *                       (call with null before spawning a new capture).
@@ -34,6 +34,8 @@ function createCaptureGuard({ killDelayMs = 400 } = {}) {
     // node ChildProcess emits 'exit'; our fake test child does too.
     if (typeof child.on === 'function') {
       child.on('exit', () => live.delete(child));
+      // A failed spawn (e.g. ENOENT) never emits 'exit', only 'close'.
+      child.on('close', () => live.delete(child));
     }
     return child;
   }

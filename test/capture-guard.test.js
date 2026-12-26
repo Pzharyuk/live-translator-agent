@@ -97,6 +97,14 @@ test('forceKill on an already-exited child is a no-op (no throw)', () => {
   assert.strictEqual(c.signalsReceived.length, 0, 'no signal to dead child');
 });
 
+test('a child that failed to spawn (close, no exit) is untracked', () => {
+  const g = createCaptureGuard();
+  const c = new (require('events').EventEmitter)();
+  g.register(c);
+  c.emit('close', -2, null);
+  assert.strictEqual(g.size, 0);
+});
+
 // runner
 (async () => {
   let pass = 0, fail = 0;

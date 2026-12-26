@@ -16,19 +16,27 @@
 // `--input-buffer` only changes the stdio read buffer for file/pipe inputs.
 // It does not enlarge the coreaudio ring. Passing a large `--input-buffer`
 // with a small `--buffer` keeps pipe reads deep and stdout blocks small.
-// On the Mac capture path the ring still follows `--buffer`. Callers that
-// need the old overrun slack can set soxBufferBytes back to 131072.
+// On the Mac capture path the ring still follows `--buffer`.
+//
+// v1.4.4 used `--buffer 8192`. On an 18-channel 44.1 kHz 32-bit device that
+// is a ~2.6 ms hardware buffer and a ~10 ms ring (coreaudio.c: 4x), and
+// broadcasts dropped with "unhandled buffer overrun". The default is 131072
+// again (~41 ms / ~165 ms) at the cost of burstier stdout. soxBufferBytes
+// overrides it.
+//
+// `-q` turns off the progress meter, which otherwise floods stderr. Warnings
+// and errors are governed by -V and still print.
 //
 // If `sox -h` does not advertise `--input-buffer`, the flag is omitted.
 // An unknown global option makes sox exit, which would drop the capture.
 
 const { spawnSync } = require('child_process');
 
-const DEFAULT_SOX_BUFFER_BYTES = 8192;
+const DEFAULT_SOX_BUFFER_BYTES = 131072;
 const DEFAULT_SOX_INPUT_BUFFER_BYTES = 131072;
-// Floor is below the 8192 default so a config can go smaller (for example
-// 4096) if a Mac log shows the effects quantum is longer than wanted. The
-// v1.4.2 floor was 16384, which would clamp the new default back up. Sox
+// Floor is far below the default so a config can go small (for example 8192 or
+// 4096) to trade overrun slack for steadier stdout. The
+// v1.4.2 floor was 16384, which would clamp those values back up. Sox
 // itself rejects a buffer <= 16.
 const MIN_SOX_BUFFER_BYTES = 1024;
 // Input slack stays at the v1.4.2 floor so a tiny input buffer can't be set
@@ -79,8 +87,8 @@ function probeSoxInputBuffer(soxBin, spawnSyncImpl = spawnSync) {
 }
 
 /**
- * Global options must precede the input spec. Order matches the intended
- * split: large input buffer, small output/processing buffer.
+ * Global options must precede the input spec: quiet flag, input buffer, then
+ * the processing/output buffer.
  */
 function buildCoreaudioSoxArgs({
   deviceName,
@@ -89,7 +97,7 @@ function buildCoreaudioSoxArgs({
   inputBufferBytes = DEFAULT_SOX_INPUT_BUFFER_BYTES,
   inputBufferSupported = true,
 } = {}) {
-  const args = [];
+  const args = ['-q'];
   const warnings = [];
   if (inputBufferBytes > 0) {
     if (inputBufferSupported) {

@@ -22,12 +22,12 @@ const {
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
 
-test('defaults: large input buffer, small output buffer', () => {
+test('defaults: 131072 input and coreaudio buffers, quiet', () => {
   const cfg = resolveSoxBufferConfig({});
   assert.strictEqual(cfg.inputBufferBytes, 131072);
-  assert.strictEqual(cfg.bufferBytes, 8192);
+  assert.strictEqual(cfg.bufferBytes, 131072);
   assert.strictEqual(DEFAULT_SOX_INPUT_BUFFER_BYTES, 131072);
-  assert.strictEqual(DEFAULT_SOX_BUFFER_BYTES, 8192);
+  assert.strictEqual(DEFAULT_SOX_BUFFER_BYTES, 131072);
 
   const { args, warnings } = buildCoreaudioSoxArgs({
     deviceName: 'AudioBox 1818 VSL',
@@ -35,9 +35,9 @@ test('defaults: large input buffer, small output buffer', () => {
     inputBufferSupported: true,
   });
   assert.deepStrictEqual(warnings, []);
-  assert.deepStrictEqual(args.slice(0, 4), ['--input-buffer', '131072', '--buffer', '8192']);
+  assert.deepStrictEqual(args.slice(0, 5), ['-q', '--input-buffer', '131072', '--buffer', '131072']);
   const t = args.indexOf('-t');
-  assert.ok(t > 3, 'global buffer options precede -t');
+  assert.ok(t > 4, 'global buffer options precede -t');
   assert.deepStrictEqual(args.slice(t), [
     '-t', 'coreaudio', 'AudioBox 1818 VSL',
     '-r', '16000',
@@ -58,7 +58,7 @@ test('existing soxBufferBytes config is still passed as --buffer', () => {
     ...cfg,
     inputBufferSupported: true,
   });
-  assert.deepStrictEqual(args.slice(0, 4), ['--input-buffer', '131072', '--buffer', '131072']);
+  assert.deepStrictEqual(args.slice(1, 5), ['--input-buffer', '131072', '--buffer', '131072']);
 });
 
 test('soxBufferBytes 262144 and custom input buffer pass through', () => {
@@ -78,7 +78,7 @@ test('0 omits that flag; both 0 omits both', () => {
   });
   assert.ok(!args.includes('--buffer'));
   assert.ok(!args.includes('--input-buffer'));
-  assert.strictEqual(args[0], '-t');
+  assert.deepStrictEqual(args.slice(0, 2), ['-q', '-t']);
 
   const outOnly = buildCoreaudioSoxArgs({
     deviceName: 'Mic',
@@ -86,7 +86,7 @@ test('0 omits that flag; both 0 omits both', () => {
     inputBufferBytes: 0,
     inputBufferSupported: true,
   });
-  assert.deepStrictEqual(outOnly.args.slice(0, 2), ['--buffer', '8192']);
+  assert.deepStrictEqual(outOnly.args.slice(1, 3), ['--buffer', '8192']);
   assert.ok(!outOnly.args.includes('--input-buffer'));
 });
 
@@ -101,15 +101,15 @@ test('output floor is 1024 so 8192 and 4096 both pass (old floor was 16384)', ()
 test('input floor stays 16384; invalid values fall back to each default', () => {
   assert.strictEqual(resolveSoxBufferConfig({ soxInputBufferBytes: 100 }).inputBufferBytes, 16384);
   assert.strictEqual(resolveSoxBufferConfig({ soxInputBufferBytes: 16384 }).inputBufferBytes, 16384);
-  assert.strictEqual(resolveSoxBufferConfig({ soxBufferBytes: 'nope' }).bufferBytes, 8192);
+  assert.strictEqual(resolveSoxBufferConfig({ soxBufferBytes: 'nope' }).bufferBytes, 131072);
   assert.strictEqual(resolveSoxBufferConfig({ soxInputBufferBytes: -5 }).inputBufferBytes, 131072);
-  assert.strictEqual(resolveSoxBufferConfig({ soxBufferBytes: -1 }).bufferBytes, 8192);
+  assert.strictEqual(resolveSoxBufferConfig({ soxBufferBytes: -1 }).bufferBytes, 131072);
   assert.strictEqual(normalizeBufferBytes(8192.9, 8192, 8192), 8192);
 });
 
 test('null config keys use defaults; remix stays after the output spec', () => {
   const cfg = resolveSoxBufferConfig({ soxBufferBytes: null, soxInputBufferBytes: null });
-  assert.strictEqual(cfg.bufferBytes, 8192);
+  assert.strictEqual(cfg.bufferBytes, 131072);
   assert.strictEqual(cfg.inputBufferBytes, 131072);
   const { args } = buildCoreaudioSoxArgs({
     deviceName: 'Mic',
@@ -128,7 +128,7 @@ test('unsupported --input-buffer is omitted and warned, --buffer kept', () => {
     inputBufferSupported: false,
   });
   assert.ok(!args.includes('--input-buffer'));
-  assert.deepStrictEqual(args.slice(0, 2), ['--buffer', '8192']);
+  assert.deepStrictEqual(args.slice(1, 3), ['--buffer', '8192']);
   assert.strictEqual(warnings.length, 1);
   assert.match(warnings[0], /--input-buffer/);
   assert.match(warnings[0], /8192/);

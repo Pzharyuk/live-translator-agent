@@ -10,6 +10,7 @@ const crypto = require('crypto');
 const { execFileSync, spawnSync, spawn } = require('child_process');
 const { parseAudioDevices } = require('./scripts/parse-audio-devices');
 const { createCaptureGuard } = require('./capture-guard');
+const { createCaptureSupervisor } = require('./capture-supervisor');
 const {
   resolveSoxBufferConfig,
   buildCoreaudioSoxArgs,
@@ -217,7 +218,6 @@ const CHUNK_SIZE = 8192;
 // State
 // ---------------------------------------------------------------------------
 
-let recording = null;
 let isStreaming = false;
 let audioBuffer = Buffer.alloc(0);
 let chunkGapTracker = null;
@@ -241,6 +241,20 @@ function soxBufferLogSuffix() {
 // two sox feeding the socket (which doubled audio into Scribe → duplicate
 // transcripts). See capture-guard.js.
 const captureGuard = createCaptureGuard();
+
+// Restarts sox when it exits on its own. See capture-supervisor.js.
+let captureLogLine = '';
+const captureSupervisor = createCaptureSupervisor({
+  guard: captureGuard,
+  onData: onAudioData,
+  onSpawn: () => {
+    // A partial chunk from a dead capture could end mid-sample.
+    audioBuffer = Buffer.alloc(0);
+    console.log(captureLogLine);
+  },
+  onGiveUp: emitStreamError,
+  log: (line) => console.warn(line),
+});
 
 // ---------------------------------------------------------------------------
 // Socket.io connection
@@ -411,8 +425,6 @@ function startSoxCoreaudio(deviceName) {
     inputBufferSupported,
   });
   const child = spawn(SOX_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-  // Track this capture so leftovers can be force-killed before the next start.
-  captureGuard.register(child);
   return {
     process: child,
     stream: () => child.stdout,
@@ -424,6 +436,23 @@ function startSoxCoreaudio(deviceName) {
   };
 }
 
+/** node-record-lpcm16 capture of the default device, in the same shape. */
+function startDefaultRecorder() {
+  const rec = recorder.record({
+    sampleRate: 16000,
+    channels: 1,
+    audioType: 'raw',
+    encoding: 'signed-integer',
+    bits: 16,
+  });
+  return {
+    process: rec.process,
+    stream: () => rec.stream(),
+    stderr: rec.process.stderr,
+    stop: () => rec.stop(),
+  };
+}
+
 function startStreaming() {
   if (isStreaming) return;
   isStreaming = true;
@@ -432,17 +461,9 @@ function startStreaming() {
     enabled: soxChunkStats,
     onReport: (stats) => console.log(formatChunkGapStats(stats)),
   });
-  // Belt-and-suspenders: kill any capture that leaked from a previous cycle
-  // BEFORE spawning the new one, so two sox can never coexist.
-  captureGuard.sweep(null);
-  // Tag this capture; a stale sox's delayed exit handler checks its own gen
-  // and bails instead of corrupting this capture's state.
-  const myGen = captureGuard.nextGen();
   audioBuffer = Buffer.alloc(0);
-  let bytesReceived = 0;
-  const startedAt = Date.now();
-  let stderrBuf = '';
 
+  // Resolved once, so a restart never silently falls back to another device.
   const deviceName = devices.find((d) => d.id === selectedDevice)?.name;
 
   // macOS-specific: when a named device is selected, spawn sox directly
@@ -451,69 +472,34 @@ function startStreaming() {
   // device + Linux all stay on the library's normal path.
   const useDirectSox = process.platform === 'darwin' && deviceName;
 
-  try {
-    if (useDirectSox) {
-      recording = startSoxCoreaudio(deviceName);
-      recording.stderr.on('data', (chunk) => { stderrBuf += chunk.toString(); });
-      recording.stream()
-        .on('data', onAudioData)
-        .on('error', (err) => emitStreamError(err));
-      recording.process.on('exit', (code, signal) => {
-        // A newer capture already owns the state — this is a stale/leftover sox
-        // exiting (e.g. one we just swept). Ignore so it can't tear down the
-        // live capture.
-        if (!captureGuard.isCurrent(myGen)) return;
-        if (!isStreaming) return; // intentional stop
-        // sox exiting on its own = error path
-        const msSinceStart = Date.now() - startedAt;
-        const synthMsg = stderrBuf || `sox exited (code=${code} signal=${signal})`;
-        emitStreamError({ message: synthMsg });
-      });
-      console.log(`[Agent] Mic capture running (16 kHz, 16-bit mono PCM) on ${deviceName} [direct coreaudio${channelSpec ? `, remix ${channelSpec}` : ''}${soxBufferLogSuffix()}]`);
-    } else {
-      const recordOpts = {
-        sampleRate: 16000,
-        channels: 1,
-        audioType: 'raw',
-        encoding: 'signed-integer',
-        bits: 16,
-      };
-      recording = recorder.record(recordOpts);
-      recording
-        .stream()
-        .on('data', onAudioData)
-        .on('error', (err) => emitStreamError(err));
-      console.log(`[Agent] Mic capture running (16 kHz, 16-bit mono PCM) on default device`);
-    }
-  } catch (err) {
-    emitStreamError(err);
-    return;
-  }
+  captureLogLine = useDirectSox
+    ? `[Agent] Mic capture running (16 kHz, 16-bit mono PCM) on ${deviceName} [direct coreaudio${channelSpec ? `, remix ${channelSpec}` : ''}${soxBufferLogSuffix()}]`
+    : '[Agent] Mic capture running (16 kHz, 16-bit mono PCM) on default device';
 
-  function onAudioData(chunk) {
-    if (chunkGapTracker) chunkGapTracker.note(chunk.length);
-    bytesReceived += chunk.length;
-    audioBuffer = Buffer.concat([audioBuffer, chunk]);
-    while (audioBuffer.length >= CHUNK_SIZE) {
-      const slice = audioBuffer.subarray(0, CHUNK_SIZE);
-      audioBuffer = audioBuffer.subarray(CHUNK_SIZE);
-      socket.emit('audio_chunk', { audio: slice.toString('base64') });
-    }
-  }
+  captureSupervisor.start(useDirectSox ? () => startSoxCoreaudio(deviceName) : startDefaultRecorder);
+}
 
-  function emitStreamError(err) {
-    if (!isStreaming) return; // already torn down
-    stopChunkGapTracker();
-    const msSinceStart = Date.now() - startedAt;
-    const message = diagnoseStreamError(err, msSinceStart, bytesReceived, stderrBuf);
-    console.error(`[Agent] Audio stream error: ${message} (raw="${err?.message ?? ''}", stderr="${stderrBuf.slice(0, 200).trim()}", bytes=${bytesReceived}, ms=${msSinceStart})`);
-    socket.emit('audio_stream_error', {
-      deviceId: selectedDevice ?? '',
-      message,
-    });
-    isStreaming = false;
-    recording = null;
+function onAudioData(chunk) {
+  if (chunkGapTracker) chunkGapTracker.note(chunk.length);
+  audioBuffer = Buffer.concat([audioBuffer, chunk]);
+  while (audioBuffer.length >= CHUNK_SIZE) {
+    const slice = audioBuffer.subarray(0, CHUNK_SIZE);
+    audioBuffer = audioBuffer.subarray(CHUNK_SIZE);
+    socket.emit('audio_chunk', { audio: slice.toString('base64') });
   }
+}
+
+/** Called once restarts are exhausted. */
+function emitStreamError({ error, msSinceStart, bytesReceived, stderr, attempts }) {
+  stopChunkGapTracker();
+  isStreaming = false;
+  const diagnosis = diagnoseStreamError(error, msSinceStart, bytesReceived, stderr);
+  const message = `${diagnosis} (gave up after ${attempts} restart attempts)`;
+  console.error(`[Agent] Audio stream error: ${message} (stderr="${stderr.slice(-200).trim()}", bytes=${bytesReceived}, ms=${msSinceStart})`);
+  socket.emit('audio_stream_error', {
+    deviceId: selectedDevice ?? '',
+    message,
+  });
 }
 
 function stopStreaming() {
@@ -521,22 +507,7 @@ function stopStreaming() {
   isStreaming = false;
   audioBuffer = Buffer.alloc(0);
   stopChunkGapTracker();
-  // Invalidate any in-flight capture: a lingering sox's exit handler will now
-  // see a newer generation and bail.
-  captureGuard.nextGen();
-
-  if (recording) {
-    try {
-      recording.stop();
-    } catch {
-      // ignore errors on cleanup
-    }
-    recording = null;
-  }
-  // Final guard: force-kill anything still tracked (covers the non-direct-sox
-  // recorder path and any straggler).
-  captureGuard.sweep(null);
-
+  captureSupervisor.stop();
   console.log('[Agent] Mic capture stopped');
 }
 
