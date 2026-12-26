@@ -464,6 +464,38 @@ test('stall: a device that never comes back uses up the retries and gives up', (
   assert.strictEqual(s.sup.active, false);
 });
 
+test('stall: a wall-clock jump (NTP, manual change) is not a stall', () => {
+  const realNow = Date.now;
+  let jumpMs = 0;
+  Date.now = () => realNow() + jumpMs; // in place before the supervisor looks
+  try {
+    const checks = [];
+    const s = setupTwoStage({
+      stallTimeoutMs: 5000,
+      now: undefined, // the default clock
+      setTimer: (fn) => { checks.push(fn); return checks.length; },
+    });
+    jumpMs = 3600000;
+    checks[0]();
+    assert.strictEqual(s.logs.length, 0);
+    assert.ok(!isDead(s.lastCap().a));
+    assert.strictEqual(checks.length, 2, 'just checks again later');
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('the default clock reports whole milliseconds', () => {
+  const s = setupTwoStage({ now: undefined });
+  s.lastCap().a.die(0);
+  assert.match(s.logs[0], /failed after \d+ms,/);
+});
+
+test('stall: a timeout beyond the setTimeout limit is capped, not turned into 1ms', () => {
+  const s = setupTwoStage({ stallTimeoutMs: 1e12 });
+  assert.deepStrictEqual(s.clock.pendingDelays(), [2 ** 31 - 1]);
+});
+
 test('stall: also covers the single-process recorder', () => {
   const s = setup({ stallTimeoutMs: 5000 });
   s.sup.start(s.spawnCapture);

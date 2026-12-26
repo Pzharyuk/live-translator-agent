@@ -27,6 +27,8 @@
 const STDERR_TAIL_CHARS = 4096;
 // How much of a stage's stderr goes into a restart log line or error event.
 const LOG_TAIL_CHARS = 500;
+// setTimeout turns anything longer into 1ms.
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 function appendTail(tail, chunk, max = STDERR_TAIL_CHARS) {
   return (tail + String(chunk)).slice(-max);
@@ -64,10 +66,12 @@ function createCaptureSupervisor({
   stableMs = 30000,
   // Restart after this long without audio; 0 disables.
   stallTimeoutMs = 0,
-  now = Date.now,
+  // Monotonic: a wall-clock correction must not look like a stall.
+  now = () => Math.round(performance.now()),
   setTimer = setTimeout,
   clearTimer = clearTimeout,
 }) {
+  const stallMs = Math.min(stallTimeoutMs, MAX_TIMER_MS);
   let active = false;
   let spawnCapture = null;
   let capture = null;
@@ -148,8 +152,8 @@ function createCaptureSupervisor({
     function checkStall() {
       watchdog = null;
       const idleMs = now() - lastDataAt;
-      if (idleMs < stallTimeoutMs) {
-        watchdog = setTimer(checkStall, stallTimeoutMs - idleMs);
+      if (idleMs < stallMs) {
+        watchdog = setTimer(checkStall, stallMs - idleMs);
         return;
       }
       const detail = describeStages(stages);
@@ -205,7 +209,7 @@ function createCaptureSupervisor({
           const detail = describeStages(stages);
           fail(new Error(detail ? `${summary}: ${detail}` : summary));
         });
-      if (stallTimeoutMs > 0) watchdog = setTimer(checkStall, stallTimeoutMs);
+      if (stallMs > 0) watchdog = setTimer(checkStall, stallMs);
       onSpawn();
     } catch (err) {
       fail(err);
