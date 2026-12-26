@@ -1,68 +1,71 @@
 'use strict';
 
-// SoX buffer flags for the direct coreaudio capture path.
+// SoX arguments and buffer config for the direct coreaudio capture path.
 //
-// SoX 14.4.2 (the Homebrew formula the agent invokes at /opt/homebrew/bin/sox,
-// and `sox -h` on that version) accepts:
-//   --buffer BYTES        size of all processing buffers (default 8192)
-//   --input-buffer BYTES  override the input buffer size (default: as --buffer)
+// In SoX 14.4.2 `--buffer` sizes two unrelated things: the coreaudio ring
+// (coreaudio.c: 4 x bufsiz) and the stdout block (setvbuf in formats.c). One
+// process therefore cannot have a deep ring AND small, steady output:
+//   8192    smooth stdout, but overruns on an 18-channel interface
+//   131072  no overruns, but stdout arrives in ~4 s bursts
+//   32768   ~1 s bursts, and still overran
+// An overrun is usually fatal: it leaves a partial frame in the ring, which sox
+// reads as end-of-file, so it exits with code 0.
 //
-// `--buffer` is what stdout is fully-buffered to (`setvbuf` in formats.c) and
-// what the coreaudio ring / device IO buffer is sized from (coreaudio.c uses
-// sox_globals.bufsiz, and the handler is SOX_FILE_NOSTDIO). v1.4.2 set
-// `--buffer 131072`, so stdout showed up in ~4 s bursts (131072 bytes of
-// 16 kHz 16-bit mono) and the daemon forwarded 8192-byte chunks back to back.
+// So capture is two sox processes joined by a pipe (see sox-pipeline.js):
+//   Stage A  coreaudio -> native-format .sox pipe, large --buffer (the ring)
+//   Stage B  .sox pipe -> remix/resample -> 16 kHz 16-bit mono, small --buffer
+// Stage A's own bursts are short because its output is wide: 131072 bytes is
+// ~41 ms at 18 ch / 44.1 kHz / 32-bit. A mono device flushes every ~0.7 s; its
+// ring is correspondingly longer, so lower soxInputRingBytes there if needed.
 //
-// `--input-buffer` only changes the stdio read buffer for file/pipe inputs.
-// It does not enlarge the coreaudio ring. Passing a large `--input-buffer`
-// with a small `--buffer` keeps pipe reads deep and stdout blocks small.
-// On the Mac capture path the ring still follows `--buffer`.
-//
-// v1.4.4 used `--buffer 8192`. On an 18-channel 44.1 kHz 32-bit device that
-// is a ~2.6 ms hardware buffer and a ~10 ms ring (coreaudio.c: 4x), and
-// broadcasts dropped with "unhandled buffer overrun". The default is now
-// 32768: enough ring slack for that device, while stdout arrives in ~1 s
-// bursts of 16 kHz mono instead of the ~4 s bursts 131072 produced (which
-// made TTS translation sound choppy). soxBufferBytes overrides it.
+// The .sox header carries channels, rate and depth, so Stage B needs no format
+// flags. Its length field is "unspecified" on a pipe, so Stage B reads to EOF.
 //
 // `-q` turns off the progress meter, which otherwise floods stderr. Warnings
 // and errors are governed by -V and still print.
-//
-// If `sox -h` does not advertise `--input-buffer`, the flag is omitted.
-// An unknown global option makes sox exit, which would drop the capture.
 
 const { spawnSync } = require('child_process');
 
-const DEFAULT_SOX_BUFFER_BYTES = 32768;
-const DEFAULT_SOX_INPUT_BUFFER_BYTES = 131072;
-// Floor is far below the default so a config can go small (for example 8192 or
-// 4096) to trade overrun slack for steadier stdout. The
-// v1.4.2 floor was 16384, which would clamp those values back up. Sox
-// itself rejects a buffer <= 16.
+// ~165 ms of coreaudio ring at 18 ch / 44.1 kHz / 32-bit.
+const DEFAULT_SOX_INPUT_RING_BYTES = 131072;
+// ~128 ms of 16 kHz 16-bit mono per stdout write.
+const DEFAULT_SOX_OUTPUT_BUFFER_BYTES = 4096;
+// Sox itself rejects a buffer <= 16.
 const MIN_SOX_BUFFER_BYTES = 1024;
-// Input slack stays at the v1.4.2 floor so a tiny input buffer can't be set
-// by accident. 0 still means "omit the flag".
 const MIN_SOX_INPUT_BUFFER_BYTES = 16384;
 
 function normalizeBufferBytes(value, fallback, floor) {
+  if (value == null) return fallback;
   const n = Number(value);
   if (!Number.isFinite(n) || n < 0) return fallback;
   if (n === 0) return 0; // explicit opt-out — omit the flag, sox default
   return Math.max(floor, Math.floor(n));
 }
 
+/**
+ * Stage A ring:   soxInputRingBytes if valid, else max(soxBufferBytes, 131072).
+ * Stage B output: soxOutputBufferBytes if valid, else 4096.
+ *
+ * soxBufferBytes predates the split, when a small value was the only way to get
+ * smooth stdout. Installs still carry 8192 or 32768 for that reason; applying
+ * those to the ring would bring the overruns back, so the legacy key can only
+ * raise it. It never reaches Stage B, where 131072 would bring the bursts back.
+ *
+ * 0 always means "omit the flag" (sox then uses 8192), legacy key included.
+ */
 function resolveSoxBufferConfig(config = {}) {
   const src = config || {};
+  const legacy = normalizeBufferBytes(src.soxBufferBytes, DEFAULT_SOX_INPUT_RING_BYTES, MIN_SOX_BUFFER_BYTES);
+  const ringFallback = legacy === 0 ? 0 : Math.max(legacy, DEFAULT_SOX_INPUT_RING_BYTES);
   return {
-    bufferBytes: normalizeBufferBytes(
-      src.soxBufferBytes == null ? DEFAULT_SOX_BUFFER_BYTES : src.soxBufferBytes,
-      DEFAULT_SOX_BUFFER_BYTES,
-      MIN_SOX_BUFFER_BYTES,
+    inputRingBytes: normalizeBufferBytes(src.soxInputRingBytes, ringFallback, MIN_SOX_BUFFER_BYTES),
+    outputBufferBytes: normalizeBufferBytes(
+      src.soxOutputBufferBytes, DEFAULT_SOX_OUTPUT_BUFFER_BYTES, MIN_SOX_BUFFER_BYTES,
     ),
+    // Off by default: it only batches Stage B's pipe reads, and a pipe read
+    // returns whatever is there, so it adds neither safety nor smoothness.
     inputBufferBytes: normalizeBufferBytes(
-      src.soxInputBufferBytes == null ? DEFAULT_SOX_INPUT_BUFFER_BYTES : src.soxInputBufferBytes,
-      DEFAULT_SOX_INPUT_BUFFER_BYTES,
-      MIN_SOX_INPUT_BUFFER_BYTES,
+      src.soxInputBufferBytes, 0, MIN_SOX_INPUT_BUFFER_BYTES,
     ),
   };
 }
@@ -87,32 +90,25 @@ function probeSoxInputBuffer(soxBin, spawnSyncImpl = spawnSync) {
   };
 }
 
-/**
- * Global options must precede the input spec: quiet flag, input buffer, then
- * the processing/output buffer.
- */
-function buildCoreaudioSoxArgs({
-  deviceName,
+/** Stage A: coreaudio device -> .sox pipe, untouched channels/rate/depth. */
+function buildCaptureStageArgs({ deviceName, inputRingBytes = DEFAULT_SOX_INPUT_RING_BYTES }) {
+  const args = ['-q'];
+  if (inputRingBytes > 0) args.push('--buffer', String(inputRingBytes));
+  args.push('-t', 'coreaudio', deviceName, '-t', 'sox', '-');
+  return args;
+}
+
+/** Stage B: .sox pipe -> 16 kHz 16-bit mono raw. Global options come first. */
+function buildDownmixStageArgs({
   channelSpec = '',
-  bufferBytes = DEFAULT_SOX_BUFFER_BYTES,
-  inputBufferBytes = DEFAULT_SOX_INPUT_BUFFER_BYTES,
-  inputBufferSupported = true,
+  outputBufferBytes = DEFAULT_SOX_OUTPUT_BUFFER_BYTES,
+  inputBufferBytes = 0,
 } = {}) {
   const args = ['-q'];
-  const warnings = [];
-  if (inputBufferBytes > 0) {
-    if (inputBufferSupported) {
-      args.push('--input-buffer', String(inputBufferBytes));
-    } else {
-      const output = bufferBytes > 0 ? String(bufferBytes) : 'the sox default';
-      warnings.push(
-        `sox does not advertise --input-buffer; omitting the ${inputBufferBytes}B input buffer and keeping --buffer ${output}. Homebrew sox 14.4.2 supports --input-buffer.`,
-      );
-    }
-  }
-  if (bufferBytes > 0) args.push('--buffer', String(bufferBytes));
+  if (inputBufferBytes > 0) args.push('--input-buffer', String(inputBufferBytes));
+  if (outputBufferBytes > 0) args.push('--buffer', String(outputBufferBytes));
   args.push(
-    '-t', 'coreaudio', deviceName,
+    '-t', 'sox', '-',
     '-r', '16000',
     '-c', '1',
     '-b', '16',
@@ -124,7 +120,7 @@ function buildCoreaudioSoxArgs({
   // channel isolates that input; a range/list (e.g. "1-8") sums those
   // channels into the mono output, with no 1/N attenuation.
   if (channelSpec) args.push('remix', String(channelSpec));
-  return { args, warnings };
+  return args;
 }
 
 function chunkStatsRequested(config = {}, env = process.env) {
@@ -217,15 +213,12 @@ function createChunkGapTracker({
 }
 
 module.exports = {
-  DEFAULT_SOX_BUFFER_BYTES,
-  DEFAULT_SOX_INPUT_BUFFER_BYTES,
-  MIN_SOX_BUFFER_BYTES,
-  MIN_SOX_INPUT_BUFFER_BYTES,
   normalizeBufferBytes,
   resolveSoxBufferConfig,
   soxHelpSupportsInputBuffer,
   probeSoxInputBuffer,
-  buildCoreaudioSoxArgs,
+  buildCaptureStageArgs,
+  buildDownmixStageArgs,
   chunkStatsRequested,
   percentileNearestRank,
   summarizeGaps,

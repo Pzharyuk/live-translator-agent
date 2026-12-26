@@ -1,6 +1,7 @@
 /*
  * Wiring tests: loads the real daemon.js with a fake socket and fake sox, and
- * checks that stop / device switch / disconnect never leave a restart behind.
+ * checks that stop / device switch / disconnect never leave a restart behind,
+ * and that refreshing the device list never interrupts capture.
  * Run: node test/daemon.test.js
  */
 const assert = require('assert');
@@ -9,12 +10,14 @@ const os = require('os');
 const path = require('path');
 const Module = require('module');
 const { EventEmitter } = require('events');
+const { PassThrough } = require('stream');
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'lta-daemon-test-'));
 fs.mkdirSync(path.join(home, '.config', 'live-translator-agent'), { recursive: true });
 fs.writeFileSync(
   path.join(home, '.config', 'live-translator-agent', 'config.json'),
-  JSON.stringify({ serverUrl: 'http://test.invalid', agentPsk: 'test' }),
+  // A small legacy soxBufferBytes, as older installs have.
+  JSON.stringify({ serverUrl: 'http://test.invalid', agentPsk: 'test', soxBufferBytes: 8192, channel: '1-8' }),
 );
 os.homedir = () => home;
 // The direct coreaudio path is macOS-only; exercise it on any test host.
@@ -25,14 +28,18 @@ const sent = [];
 const serverSend = socket.emit.bind(socket);
 socket.emit = (event, payload) => { sent.push([event, payload]); return true; };
 socket.disconnect = () => {};
+socket.connected = true;
 
 const children = [];
 function fakeSpawn(bin, args) {
   const child = new EventEmitter();
+  child.bin = bin;
   child.args = args;
   child.exitCode = null;
   child.signalCode = null;
-  child.stdout = new EventEmitter();
+  child.signals = [];
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
   child.stderr = new EventEmitter();
   child.die = (code, signal = null) => {
     if (child.exitCode !== null || child.signalCode !== null) return;
@@ -41,10 +48,15 @@ function fakeSpawn(bin, args) {
     child.emit('exit', code, signal);
     child.emit('close', code, signal);
   };
-  child.kill = (sig) => { child.die(null, sig); return true; };
+  child.kill = (sig) => { child.signals.push(sig); child.die(null, sig); return true; };
   children.push(child);
   return child;
 }
+
+let inputDevices = [{ id: 'a', name: 'Box A' }, { id: 'b', name: 'Box B' }];
+let syncEnumerations = 0;
+// refresh_devices calls waiting for system_profiler to answer.
+const refreshes = [];
 
 const realLoad = Module._load;
 Module._load = function load(request, ...rest) {
@@ -53,11 +65,12 @@ Module._load = function load(request, ...rest) {
     return {
       spawn: fakeSpawn,
       spawnSync: () => ({ stdout: '--input-buffer BYTES\n', stderr: '' }),
-      execFileSync: () => '{}',
+      execFileSync: () => { syncEnumerations += 1; return '{}'; },
+      execFile: (cmd, args, options, cb) => { refreshes.push({ cmd, options, cb }); },
     };
   }
   if (request === './scripts/parse-audio-devices') {
-    return { parseAudioDevices: () => [{ id: 'a', name: 'Box A' }, { id: 'b', name: 'Box B' }] };
+    return { parseAudioDevices: () => inputDevices };
   }
   return realLoad.call(this, request, ...rest);
 };
@@ -77,6 +90,9 @@ require('../daemon');
 
 const wait = (ms) => new Promise((r) => realSetTimeout(r, ms));
 const alive = () => children.filter((c) => c.exitCode === null && c.signalCode === null);
+// One capture is two processes: Stage A (coreaudio) and Stage B (downmix).
+const stageA = () => alive().find((c) => c.args.includes('coreaudio'));
+const stageB = () => alive().find((c) => c.args.includes('raw'));
 const errorsSent = () => sent.filter(([e]) => e === 'audio_stream_error');
 const onAir = () => serverSend('broadcast_status', { active: true, source: 'remote' });
 const offAir = () => serverSend('broadcast_status', { active: false });
@@ -88,32 +104,81 @@ const freshBroadcast = () => { offAir(); onAir(); sent.length = 0; };
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
 
+test('with no device selected, the default recorder still runs as one process and restarts', async () => {
+  onAir();
+  assert.strictEqual(alive().length, 1);
+  const [rec] = alive();
+  assert.strictEqual(rec.bin, 'sox', 'node-record-lpcm16, not the direct coreaudio path');
+  assert.ok(!rec.args.includes('coreaudio'));
+  rec.stdout.emit('data', Buffer.alloc(4096));
+  assert.deepStrictEqual(sent.map(([e]) => e), ['audio_chunk']);
+  rec.die(1);
+  await pastRestart();
+  assert.strictEqual(alive().length, 1);
+  assert.strictEqual(errorsSent().length, 0);
+  offAir();
+  assert.strictEqual(alive().length, 0);
+});
+
 test('sox exiting mid-broadcast is restarted on the same device with no stream error', async () => {
   serverSend('select_device', { id: 'a' });
   onAir();
-  alive()[0].die(0);
+  stageA().die(0);
   onAir(); // status re-broadcast during the wait must not double-start
   assert.strictEqual(alive().length, 0);
   await pastRestart();
-  assert.strictEqual(alive().length, 1);
-  assert.ok(alive()[0].args.includes('Box A'));
+  assert.strictEqual(alive().length, 2);
+  assert.ok(stageA().args.includes('Box A'));
   assert.strictEqual(errorsSent().length, 0);
 });
 
 test('audio is forwarded from the restarted capture without the dead one\'s partial chunk', async () => {
   freshBroadcast();
-  alive()[0].stdout.emit('data', Buffer.alloc(3, 1));
-  alive()[0].die(0);
+  stageB().stdout.emit('data', Buffer.alloc(3, 1));
+  stageA().die(0);
   await pastRestart();
   sent.length = 0;
-  alive()[0].stdout.emit('data', Buffer.alloc(8192, 2));
+  stageB().stdout.emit('data', Buffer.alloc(4096, 2));
   assert.deepStrictEqual(sent.map(([e]) => e), ['audio_chunk']);
-  assert.deepStrictEqual(Buffer.from(sent[0][1].audio, 'base64'), Buffer.alloc(8192, 2));
+  assert.deepStrictEqual(Buffer.from(sent[0][1].audio, 'base64'), Buffer.alloc(4096, 2));
+});
+
+test('capture runs as two stages: large ring despite a small legacy buffer, remix in Stage B', async () => {
+  freshBroadcast();
+  assert.strictEqual(alive().length, 2);
+  assert.deepStrictEqual(stageA().args, [
+    '-q', '--buffer', '131072', '-t', 'coreaudio', 'Box A', '-t', 'sox', '-',
+  ]);
+  assert.deepStrictEqual(stageB().args.slice(0, 3), ['-q', '--buffer', '4096']);
+  assert.deepStrictEqual(stageB().args.slice(-2), ['remix', '1-8']);
+});
+
+test('audio is emitted in 4096-byte chunks, in order, keeping the remainder', async () => {
+  freshBroadcast();
+  const pcm = Buffer.from(Array.from({ length: 12288 }, (_, i) => i % 251));
+  stageB().stdout.emit('data', pcm.subarray(0, 10000));
+  assert.deepStrictEqual(sent.map(([e]) => e), ['audio_chunk', 'audio_chunk']);
+  stageB().stdout.emit('data', pcm.subarray(10000));
+  const chunks = sent.map(([, p]) => Buffer.from(p.audio, 'base64'));
+  assert.deepStrictEqual(chunks.map((c) => c.length), [4096, 4096, 4096]);
+  assert.deepStrictEqual(Buffer.concat(chunks), pcm);
+});
+
+test('Stage B dying takes Stage A with it and restarts one pair', async () => {
+  freshBroadcast();
+  const before = children.length;
+  const a = stageA();
+  stageB().die(1);
+  assert.deepStrictEqual(a.signals, ['SIGTERM']);
+  assert.strictEqual(alive().length, 0);
+  await pastRestart();
+  assert.strictEqual(children.length, before + 2);
+  assert.strictEqual(alive().length, 2);
 });
 
 test('broadcast stop during backoff cancels the restart', async () => {
   freshBroadcast();
-  alive()[0].die(0);
+  stageA().die(0);
   const before = children.length;
   offAir();
   await pastRestart();
@@ -122,7 +187,7 @@ test('broadcast stop during backoff cancels the restart', async () => {
 
 test('socket disconnect during backoff cancels the restart', async () => {
   freshBroadcast();
-  alive()[0].die(0);
+  stageA().die(0);
   const before = children.length;
   serverSend('disconnect', 'transport close');
   await pastRestart();
@@ -131,13 +196,13 @@ test('socket disconnect during backoff cancels the restart', async () => {
 
 test('device switch during backoff leaves exactly one capture, on the new device', async () => {
   freshBroadcast();
-  alive()[0].die(0);
+  stageA().die(0);
   const before = children.length;
   serverSend('select_device', { id: 'b' });
   await pastRestart();
-  assert.strictEqual(children.length, before + 1);
-  assert.strictEqual(alive().length, 1);
-  assert.ok(alive()[0].args.includes('Box B'));
+  assert.strictEqual(children.length, before + 2);
+  assert.strictEqual(alive().length, 2);
+  assert.ok(stageA().args.includes('Box B'));
 });
 
 test('device switch while streaming does not trigger a restart of the old capture', async () => {
@@ -145,8 +210,8 @@ test('device switch while streaming does not trigger a restart of the old captur
   const before = children.length;
   serverSend('select_device', { id: 'a' });
   await pastRestart();
-  assert.strictEqual(children.length, before + 1);
-  assert.strictEqual(alive().length, 1);
+  assert.strictEqual(children.length, before + 2);
+  assert.strictEqual(alive().length, 2);
   assert.strictEqual(errorsSent().length, 0);
   offAir();
 });
@@ -155,7 +220,7 @@ test('after giving up, one error is sent and the next broadcast_status starts a 
   freshBroadcast();
   timeScale = 0.001;
   for (let i = 0; i < 9; i++) {
-    alive()[0].die(2);
+    stageA().die(2);
     await wait(30);
   }
   timeScale = 1;
@@ -164,11 +229,119 @@ test('after giving up, one error is sent and the next broadcast_status starts a 
   assert.match(errorsSent()[0][1].message, /gave up after 8 restart attempts/);
   const before = children.length;
   onAir(); // no "off" in between
-  assert.strictEqual(children.length, before + 1);
-  alive()[0].die(0); // and it has a full retry budget again
+  assert.strictEqual(children.length, before + 2);
+  stageA().die(0); // and it has a full retry budget again
   await pastRestart();
-  assert.strictEqual(alive().length, 1);
+  assert.strictEqual(alive().length, 2);
   offAir();
+});
+
+test('an instant failure with a stderr reason is reported as that, not as a mic permission problem', async () => {
+  freshBroadcast();
+  timeScale = 0.001;
+  for (let i = 0; i < 9; i++) {
+    stageA().stderr.emit('data', Buffer.from('sox FAIL formats: no such device\n'));
+    stageA().die(2);
+    await wait(30);
+  }
+  timeScale = 1;
+  const { message } = errorsSent()[0][1];
+  assert.match(message, /Stage A \(coreaudio\) exited \(code=2 signal=null\): sox FAIL formats: no such device/);
+  assert.doesNotMatch(message, /permission/i);
+  offAir();
+});
+
+test('refresh_devices is async: audio flows while it is pending and a second request is ignored', async () => {
+  freshBroadcast();
+  const running = alive();
+  const syncBefore = syncEnumerations;
+  serverSend('refresh_devices');
+  serverSend('refresh_devices');
+  assert.strictEqual(refreshes.length, 1);
+  assert.strictEqual(refreshes[0].cmd, 'system_profiler');
+  assert.strictEqual(refreshes[0].options.timeout, 5000);
+  assert.strictEqual(syncEnumerations, syncBefore, 'no blocking enumeration');
+  stageB().stdout.emit('data', Buffer.alloc(4096));
+  assert.deepStrictEqual(sent.map(([e]) => e), ['audio_chunk'], 'audio out, not registered yet');
+
+  sent.length = 0;
+  inputDevices = [...inputDevices, { id: 'c', name: 'Box C' }];
+  refreshes.shift().cb(null, '{}');
+  await wait(5);
+  const [event, payload] = sent[0];
+  assert.strictEqual(event, 'register_audio_source');
+  assert.deepStrictEqual(payload.devices.map((d) => d.id), ['a', 'b', 'c']);
+  assert.strictEqual(payload.selectedDevice, 'a');
+  assert.deepStrictEqual(alive(), running, 'capture untouched');
+});
+
+test('a failed refresh keeps the device list and the capture, and allows another refresh', async () => {
+  freshBroadcast();
+  const running = alive();
+  serverSend('refresh_devices');
+  refreshes.shift().cb(new Error('timed out'), '');
+  await wait(5);
+  const [event, payload] = sent[0];
+  assert.strictEqual(event, 'register_audio_source', 'the server still gets an answer');
+  assert.deepStrictEqual(payload.devices.map((d) => d.id), ['a', 'b', 'c']);
+  assert.strictEqual(payload.selectedDevice, 'a');
+  assert.deepStrictEqual(alive(), running);
+  serverSend('refresh_devices');
+  assert.strictEqual(refreshes.length, 1, 'in-flight guard was released');
+  refreshes.shift().cb(null, '{}');
+  await wait(5);
+});
+
+test('a device picked while a refresh is pending is what gets registered', async () => {
+  freshBroadcast();
+  serverSend('refresh_devices');
+  serverSend('select_device', { id: 'b' });
+  refreshes.shift().cb(null, '{}');
+  await wait(5);
+  assert.strictEqual(sent.find(([e]) => e === 'register_audio_source')[1].selectedDevice, 'b');
+  assert.ok(stageA().args.includes('Box B'));
+});
+
+test('a refresh that finishes while disconnected leaves registration to the reconnect', async () => {
+  serverSend('refresh_devices');
+  serverSend('disconnect', 'transport close');
+  socket.connected = false;
+  sent.length = 0;
+  inputDevices = inputDevices.filter((d) => d.id !== 'c');
+  refreshes.shift().cb(null, '{}');
+  await wait(5);
+  assert.deepStrictEqual(sent, []);
+  socket.connected = true;
+  serverSend('connect');
+  assert.strictEqual(sent.length, 1);
+  assert.deepStrictEqual(sent[0][1].devices.map((d) => d.id), ['a', 'b']);
+});
+
+test('a refresh that finds the selected device gone stops both stages and clears the selection', async () => {
+  freshBroadcast();
+  assert.ok(stageA().args.includes('Box B'));
+  const before = children.length;
+  serverSend('refresh_devices');
+  inputDevices = inputDevices.filter((d) => d.id !== 'b');
+  refreshes.shift().cb(null, '{}');
+  await pastRestart();
+  assert.strictEqual(alive().length, 0);
+  assert.strictEqual(children.length, before, 'no restart');
+  const registered = sent.find(([e]) => e === 'register_audio_source')[1];
+  assert.strictEqual(registered.selectedDevice, null);
+  assert.deepStrictEqual(registered.devices.map((d) => d.id), ['a']);
+});
+
+test('process exit SIGKILLs a stage that is ignoring SIGTERM', async () => {
+  serverSend('select_device', { id: 'a' });
+  freshBroadcast();
+  const a = stageA();
+  const kill = a.kill;
+  a.kill = (sig) => (sig === 'SIGKILL' ? kill(sig) : true);
+  offAir();
+  assert.deepStrictEqual(alive(), [a]);
+  process.emit('exit', 0); // what process.exit() does, without leaving the test
+  assert.strictEqual(alive().length, 0);
 });
 
 (async () => {

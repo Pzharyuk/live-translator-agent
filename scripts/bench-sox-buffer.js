@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 'use strict';
 
-// Compare sox stdout delivery for the v1.4.2 buffer vs the split buffers.
+// Compare sox stdout delivery for the old single-process buffers vs Stage B of
+// the two-stage pipeline.
 //
 // Generates SECONDS of 16 kHz 16-bit mono PCM, paces it at realtime
-// (32000 bytes/s) with `pv -L 32000`, and feeds it to sox using the same
-// global buffer flags the daemon passes. The input type is raw, not
-// coreaudio — Linux has no coreaudio, and SoX's coreaudio ring is sized
-// from `--buffer` rather than `--input-buffer` (see README).
+// (32000 bytes/s) with `pv -L 32000`, and feeds it to sox using the global
+// buffer flags under test. The input type is raw, not coreaudio, so this says
+// nothing about ring overruns (Stage A) — only about stdout smoothness.
 //
 // Reads are Node `child.stdout` 'data' events with the default 64 KiB
 // highWaterMark, which is how daemon.js reads sox.
@@ -15,24 +15,14 @@
 // Usage: node scripts/bench-sox-buffer.js [seconds]
 
 const { spawn, execFileSync } = require('child_process');
-const { buildCoreaudioSoxArgs, percentileNearestRank } = require('../sox-args');
+const { buildDownmixStageArgs, percentileNearestRank } = require('../sox-args');
 
 const SECONDS = Number(process.argv[2] || 60);
 const RATE_BYTES = 32000; // 16 kHz * 16-bit * mono
 
-function flagsFor(bufferBytes, inputBufferBytes) {
-  const { args } = buildCoreaudioSoxArgs({
-    deviceName: 'bench',
-    bufferBytes,
-    inputBufferBytes,
-    inputBufferSupported: inputBufferBytes > 0,
-  });
-  const flags = [];
-  for (let i = 0; i < args.length; i += 1) {
-    if (args[i] === '-t' && args[i + 1] === 'coreaudio') break;
-    flags.push(args[i]);
-  }
-  return flags;
+function flagsFor(outputBufferBytes) {
+  const args = buildDownmixStageArgs({ outputBufferBytes });
+  return args.slice(1, args.indexOf('-t')); // run() adds -q itself
 }
 
 function percentile(sorted, p) {
@@ -118,9 +108,9 @@ function run(name, flags) {
 
 (async () => {
   const cases = [
-    ['old --buffer 131072', flagsFor(131072, 0)],
-    ['new --input-buffer 131072 --buffer 8192', flagsFor(8192, 131072)],
-    ['control --buffer 8192 (no input-buffer)', flagsFor(8192, 0)],
+    ['single process --buffer 131072', flagsFor(131072)],
+    ['single process --buffer 32768', flagsFor(32768)],
+    ['stage B --buffer 4096', flagsFor(4096)],
   ];
   const results = [];
   for (const [name, flags] of cases) {

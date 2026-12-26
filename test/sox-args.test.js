@@ -6,13 +6,12 @@
 const assert = require('assert');
 const { execFileSync } = require('child_process');
 const {
-  DEFAULT_SOX_BUFFER_BYTES,
-  DEFAULT_SOX_INPUT_BUFFER_BYTES,
   normalizeBufferBytes,
   resolveSoxBufferConfig,
   soxHelpSupportsInputBuffer,
   probeSoxInputBuffer,
-  buildCoreaudioSoxArgs,
+  buildCaptureStageArgs,
+  buildDownmixStageArgs,
   chunkStatsRequested,
   createChunkGapTracker,
   formatChunkGapStats,
@@ -22,116 +21,89 @@ const {
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
 
-test('defaults: 131072 input buffer, 32768 coreaudio buffer, quiet', () => {
-  const cfg = resolveSoxBufferConfig({});
-  assert.strictEqual(cfg.inputBufferBytes, 131072);
-  assert.strictEqual(cfg.bufferBytes, 32768);
-  assert.strictEqual(DEFAULT_SOX_INPUT_BUFFER_BYTES, 131072);
-  assert.strictEqual(DEFAULT_SOX_BUFFER_BYTES, 32768);
-
-  const { args, warnings } = buildCoreaudioSoxArgs({
-    deviceName: 'AudioBox 1818 VSL',
-    ...cfg,
-    inputBufferSupported: true,
-  });
-  assert.deepStrictEqual(warnings, []);
-  assert.deepStrictEqual(args.slice(0, 5), ['-q', '--input-buffer', '131072', '--buffer', '32768']);
-  const t = args.indexOf('-t');
-  assert.ok(t > 4, 'global buffer options precede -t');
-  assert.deepStrictEqual(args.slice(t), [
+test('Stage A: large ring, native format, .sox pipe on stdout, no remix or resample', () => {
+  const { inputRingBytes } = resolveSoxBufferConfig({});
+  assert.deepStrictEqual(buildCaptureStageArgs({ deviceName: 'AudioBox 1818 VSL', inputRingBytes }), [
+    '-q', '--buffer', '131072',
     '-t', 'coreaudio', 'AudioBox 1818 VSL',
-    '-r', '16000',
-    '-c', '1',
-    '-b', '16',
-    '-e', 'signed-integer',
-    '-t', 'raw',
-    '-',
+    '-t', 'sox', '-',
   ]);
 });
 
-test('existing soxBufferBytes config is still passed as --buffer', () => {
-  const cfg = resolveSoxBufferConfig({ soxBufferBytes: 131072 });
-  assert.strictEqual(cfg.bufferBytes, 131072, 'explicit legacy value honored');
-  assert.strictEqual(cfg.inputBufferBytes, 131072, 'input default still applied');
-  const { args } = buildCoreaudioSoxArgs({
-    deviceName: 'Mic',
-    ...cfg,
-    inputBufferSupported: true,
-  });
-  assert.deepStrictEqual(args.slice(1, 5), ['--input-buffer', '131072', '--buffer', '131072']);
+test('Stage B: small buffer, .sox pipe on stdin, 16 kHz 16-bit mono raw on stdout', () => {
+  const cfg = resolveSoxBufferConfig({});
+  assert.deepStrictEqual(buildDownmixStageArgs(cfg), [
+    '-q', '--buffer', '4096',
+    '-t', 'sox', '-',
+    '-r', '16000', '-c', '1', '-b', '16', '-e', 'signed-integer', '-t', 'raw', '-',
+  ]);
 });
 
-test('soxBufferBytes 262144 and custom input buffer pass through', () => {
-  const cfg = resolveSoxBufferConfig({ soxBufferBytes: 262144, soxInputBufferBytes: 65536 });
-  assert.strictEqual(cfg.bufferBytes, 262144);
-  assert.strictEqual(cfg.inputBufferBytes, 65536);
+test('remix is a Stage B effect placed after the output spec', () => {
+  for (const spec of ['1', '1-8', '1,3,5']) {
+    const args = buildDownmixStageArgs({ channelSpec: spec, outputBufferBytes: 4096 });
+    assert.deepStrictEqual(args.slice(-5), ['-t', 'raw', '-', 'remix', spec]);
+  }
 });
 
-test('0 omits that flag; both 0 omits both', () => {
-  const none = resolveSoxBufferConfig({ soxBufferBytes: 0, soxInputBufferBytes: 0 });
-  assert.strictEqual(none.bufferBytes, 0);
-  assert.strictEqual(none.inputBufferBytes, 0);
-  const { args } = buildCoreaudioSoxArgs({
-    deviceName: 'Mic',
-    ...none,
-    inputBufferSupported: true,
-  });
-  assert.ok(!args.includes('--buffer'));
-  assert.ok(!args.includes('--input-buffer'));
-  assert.deepStrictEqual(args.slice(0, 2), ['-q', '-t']);
-
-  const outOnly = buildCoreaudioSoxArgs({
-    deviceName: 'Mic',
-    bufferBytes: 8192,
-    inputBufferBytes: 0,
-    inputBufferSupported: true,
-  });
-  assert.deepStrictEqual(outOnly.args.slice(1, 3), ['--buffer', '8192']);
-  assert.ok(!outOnly.args.includes('--input-buffer'));
+test('Stage A ring: soxInputRingBytes wins, even below a legacy soxBufferBytes', () => {
+  const ring = (config) => resolveSoxBufferConfig(config).inputRingBytes;
+  assert.strictEqual(ring({ soxInputRingBytes: 262144 }), 262144);
+  assert.strictEqual(ring({ soxInputRingBytes: 32768, soxBufferBytes: 131072 }), 32768);
 });
 
-test('output floor is 1024 so 8192 and 4096 both pass (old floor was 16384)', () => {
-  assert.strictEqual(resolveSoxBufferConfig({ soxBufferBytes: 8192 }).bufferBytes, 8192);
-  assert.strictEqual(resolveSoxBufferConfig({ soxBufferBytes: 4096 }).bufferBytes, 4096);
-  assert.strictEqual(resolveSoxBufferConfig({ soxBufferBytes: 100 }).bufferBytes, 1024);
-  assert.strictEqual(resolveSoxBufferConfig({ soxBufferBytes: 9000 }).bufferBytes, 9000);
-  assert.strictEqual(resolveSoxBufferConfig({ soxBufferBytes: 16384 }).bufferBytes, 16384);
+test('Stage A ring: legacy soxBufferBytes can raise it but never shrink it', () => {
+  const ring = (config) => resolveSoxBufferConfig(config).inputRingBytes;
+  assert.strictEqual(ring({ soxBufferBytes: 8192 }), 131072);
+  assert.strictEqual(ring({ soxBufferBytes: 32768 }), 131072);
+  assert.strictEqual(ring({ soxBufferBytes: 131072 }), 131072);
+  assert.strictEqual(ring({ soxBufferBytes: 262144 }), 262144);
 });
 
-test('input floor stays 16384; invalid values fall back to each default', () => {
-  assert.strictEqual(resolveSoxBufferConfig({ soxInputBufferBytes: 100 }).inputBufferBytes, 16384);
-  assert.strictEqual(resolveSoxBufferConfig({ soxInputBufferBytes: 16384 }).inputBufferBytes, 16384);
-  assert.strictEqual(resolveSoxBufferConfig({ soxBufferBytes: 'nope' }).bufferBytes, 32768);
-  assert.strictEqual(resolveSoxBufferConfig({ soxInputBufferBytes: -5 }).inputBufferBytes, 131072);
-  assert.strictEqual(resolveSoxBufferConfig({ soxBufferBytes: -1 }).bufferBytes, 32768);
-  assert.strictEqual(normalizeBufferBytes(8192.9, 8192, 8192), 8192);
+test('Stage B buffer follows soxOutputBufferBytes only, never soxBufferBytes', () => {
+  const out = (config) => resolveSoxBufferConfig(config).outputBufferBytes;
+  assert.strictEqual(out({ soxBufferBytes: 131072 }), 4096);
+  assert.strictEqual(out({ soxInputRingBytes: 262144 }), 4096);
+  assert.strictEqual(out({ soxOutputBufferBytes: 8192 }), 8192);
 });
 
-test('null config keys use defaults; remix stays after the output spec', () => {
-  const cfg = resolveSoxBufferConfig({ soxBufferBytes: null, soxInputBufferBytes: null });
-  assert.strictEqual(cfg.bufferBytes, 32768);
-  assert.strictEqual(cfg.inputBufferBytes, 131072);
-  const { args } = buildCoreaudioSoxArgs({
-    deviceName: 'Mic',
-    channelSpec: '1-8',
-    ...cfg,
-    inputBufferSupported: true,
-  });
-  assert.deepStrictEqual(args.slice(-2), ['remix', '1-8']);
+test('0 omits --buffer on the stage that key controls', () => {
+  const flags = (config) => {
+    const cfg = resolveSoxBufferConfig(config);
+    return [
+      buildCaptureStageArgs({ deviceName: 'Mic', ...cfg }).includes('--buffer'),
+      buildDownmixStageArgs(cfg).includes('--buffer'),
+    ];
+  };
+  assert.deepStrictEqual(flags({ soxInputRingBytes: 0 }), [false, true]);
+  assert.deepStrictEqual(flags({ soxOutputBufferBytes: 0 }), [true, false]);
+  assert.deepStrictEqual(flags({ soxBufferBytes: 0 }), [false, true], 'legacy opt-out still honored');
+  assert.deepStrictEqual(flags({ soxBufferBytes: 0, soxInputRingBytes: 65536 }), [true, true]);
 });
 
-test('unsupported --input-buffer is omitted and warned, --buffer kept', () => {
-  const { args, warnings } = buildCoreaudioSoxArgs({
-    deviceName: 'Mic',
-    bufferBytes: 8192,
-    inputBufferBytes: 131072,
-    inputBufferSupported: false,
-  });
-  assert.ok(!args.includes('--input-buffer'));
-  assert.deepStrictEqual(args.slice(1, 3), ['--buffer', '8192']);
-  assert.strictEqual(warnings.length, 1);
-  assert.match(warnings[0], /--input-buffer/);
-  assert.match(warnings[0], /8192/);
+test('invalid and null values fall back to the defaults; tiny values are clamped up', () => {
+  const defaults = { inputRingBytes: 131072, outputBufferBytes: 4096, inputBufferBytes: 0 };
+  assert.deepStrictEqual(resolveSoxBufferConfig(null), defaults);
+  for (const bad of [null, 'nope', -1]) {
+    assert.deepStrictEqual(resolveSoxBufferConfig({
+      soxBufferBytes: bad, soxInputRingBytes: bad, soxOutputBufferBytes: bad, soxInputBufferBytes: bad,
+    }), defaults, String(bad));
+  }
+  // An unusable new key must not mask a usable legacy one.
+  assert.strictEqual(resolveSoxBufferConfig({ soxInputRingBytes: 'nope', soxBufferBytes: 262144 }).inputRingBytes, 262144);
+  const tiny = resolveSoxBufferConfig({ soxInputRingBytes: 17, soxOutputBufferBytes: 17, soxInputBufferBytes: 100 });
+  assert.deepStrictEqual(tiny, { inputRingBytes: 1024, outputBufferBytes: 1024, inputBufferBytes: 16384 });
+  assert.strictEqual(normalizeBufferBytes(8192.9, 8192, 1024), 8192);
+});
+
+test('--input-buffer is opt-in and only ever reaches Stage B', () => {
+  assert.ok(!buildDownmixStageArgs(resolveSoxBufferConfig({})).includes('--input-buffer'));
+  const cfg = resolveSoxBufferConfig({ soxInputBufferBytes: 65536 });
+  assert.deepStrictEqual(
+    buildDownmixStageArgs(cfg).slice(0, 5),
+    ['-q', '--input-buffer', '65536', '--buffer', '4096'],
+  );
+  assert.ok(!buildCaptureStageArgs({ deviceName: 'Mic', ...cfg }).includes('--input-buffer'));
 });
 
 test('sox -h parser recognizes --input-buffer and ignores unrelated text', () => {
