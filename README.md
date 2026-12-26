@@ -129,17 +129,59 @@ launchctl list | grep live-translator      # raw launchctl
 | `device` | _(system default)_ | Audio input device name (see `sox -d --list-devtypes`) |
 | `agentPsk` | `""` | Pre-shared key the server requires from agents. Get this from your server admin (`auth.agent_psk` in `application.yaml` / `AGENT_PSK` env). The `AGENT_PSK` env var overrides this field if both are set. |
 | `channel` | _(unset)_ | Which input channels of a multi-channel coreaudio device should feed the mono output. Accepts a number (`1`), a sox range string (`"1-8"`), a comma list (`"1,3,5"`), or an array (`[1,3,5]`). Sox `remix` *sums* the selected channels (no 1/N attenuation), so silent channels contribute zero and any active channel passes through at full amplitude. Required for multi-channel interfaces (PreSonus AudioBox, MOTU, RME) where the default downmix would silence a mic. Leave unset for laptops / USB mics. |
-| `soxBufferBytes` | `8192` | Sox `--buffer` for the direct coreaudio path: processing block and stdout buffer. `8192` keeps stdout moving in small blocks (v1.4.2's default of `131072` delivered ~4 s bursts, and the daemon then forwarded sixteen 8192-byte chunks back to back). A value already set in `config.json` is still passed as `--buffer`; remove the key or set `8192` to pick up this default. `0` omits the flag (sox's own default, also 8192). Values below 1024 are clamped up (previously 16384). |
-| `soxInputBufferBytes` | `131072` | Sox `--input-buffer`: stdio read buffer for file/pipe input, separate from `--buffer`, so a deep input buffer does not enlarge stdout writes. `0` omits the flag. Values below 16384 are clamped up. SoX 14.4.2 (Homebrew `sox`, `/opt/homebrew/bin/sox`) advertises this in `sox -h`. If it does not, the agent omits the flag and logs a warning — an unknown sox global option would exit and kill capture. |
-| `soxChunkStats` | `false` | When true, log sox stdout inter-arrival time once a minute (`p50` / `p95` / `max`, plus `bytesP50`). Env `SOX_CHUNK_STATS=1` turns it on and `SOX_CHUNK_STATS=0` turns it off; the env var wins over this key. Off by default. |
+| `soxInputRingBytes` | 8192 per input channel, at most `131072` | `--buffer` of Stage A, which sizes the coreaudio ring. Larger absorbs longer stalls before audio is lost, but makes a device with few channels burstier. Values below 1024 are clamped up; `0` omits the flag (sox's own default, 8192). See _Two-stage capture_ below. |
+| `soxOutputBufferBytes` | `4096` | `--buffer` of Stage B, which sizes each PCM write to the agent: 4096 bytes is 128 ms. Larger values make delivery burstier. Values below 1024 are clamped up; `0` omits the flag. |
+| `soxBufferBytes` | _(unset)_ | Older single-process setting, still honored for Stage A only: it can raise the ring above its default but not lower it, except that `0` still omits the flag. Ignored when `soxInputRingBytes` is set. Safe to remove. |
+| `soxInputBufferBytes` | _(unset)_ | Optional `--input-buffer` for Stage B's pipe reads. Rarely useful, and it does **not** affect the coreaudio ring. Values below 16384 are clamped up. If `sox -h` doesn't list the flag, the agent logs a warning and ignores this key. |
+| `captureStallTimeoutMs` | `5000` | Restart capture after this many milliseconds without any audio data, for example when a USB interface is unplugged. A quiet room is not a stall. Values below 1000 are clamped up, and values above 2147483647 down; `0` disables the check. Keep it longer than the gap between audio blocks if you raise the buffer sizes a lot. |
+| `soxChunkStats` | `false` | When true, log the inter-arrival time of Stage B's output once a minute (`p50` / `p95` / `max`, plus `bytesP50`). Env `SOX_CHUNK_STATS=1` turns it on and `SOX_CHUNK_STATS=0` turns it off; the env var wins over this key. Off by default. |
 
-### Sox buffers and the coreaudio ring
+Numeric settings that are empty, negative or not a number are ignored and the default is used.
 
-`--buffer` in SoX 14.4.2 sizes **both** the stdout block and the coreaudio ring (`src/coreaudio.c` uses `sox_globals.bufsiz`). `--input-buffer` only overrides the stdio read buffer for file and pipe inputs (`src/formats.c`). The coreaudio handler is not a stdio handler, so it does not read `input_bufsiz`.
+### Two-stage capture (macOS, named device)
 
-The split defaults (`--input-buffer 131072 --buffer 8192`) keep stdout in small blocks instead of multi-second bursts. They also return the coreaudio ring to the smaller `--buffer`. If the log shows `coreaudio: unhandled buffer overrun. Data discarded` again, raise `soxBufferBytes` (for example back to `131072`). That restores the v1.4.2 tradeoff: more overrun slack, burstier stdout.
+When a device is selected on macOS, capture runs as two sox processes joined by a FIFO:
 
-SoX's effects buffer holds `bufsiz` samples, so on a 16 kHz 16-bit raw pipe `--buffer 8192` shows up as about 16384-byte reads (~0.5 s). The ~256 ms figure is the stdout `setvbuf` size (8192 bytes of s16 mono). Coreaudio cannot be exercised on Linux; `node scripts/bench-sox-buffer.js` measures the paced-pipe case only. Turn on `soxChunkStats` on the Mac to see the real inter-arrival times. If those gaps sit near 0.5 s and you want them shorter, set `soxBufferBytes` to `4096`.
+```text
+Stage A:  sox -q --buffer 131072 -t coreaudio "<device>" -t sox -
+Stage B:  sox -q --buffer 4096 -t sox - -r 16000 -c 1 -b 16 -e signed-integer -t raw - [remix <channel>]
+```
+
+SoX 14.4.2 uses `--buffer` for both the coreaudio ring and the stdout block, so a single process has to trade one against the other. On an 18-channel 44.1 kHz interface, `8192` overran the ring and `131072` delivered audio in 4-second bursts; `32768` was bursty and still overran. An overrun usually ends sox, because the partial frame it leaves behind reads as end-of-file.
+
+- **Stage A** only captures. It keeps the device's own channels, rate and depth, and has a large ring (about 165 ms on that interface).
+- **Stage B** does the `remix`, resampling and conversion, and writes a small block every 128 ms. The `.sox` stream header tells it the input format.
+
+The two are joined by a real FIFO because Node's own child-process pipes are Unix sockets, and SoX 14.4.2 mistakes a socket for a regular file: it takes the few bytes queued at that moment as the length of the recording and exits. The FIFO lives in a private temp directory and is unlinked as soon as both ends are open. The audio between the stages never passes through the agent process.
+
+Which setting applies:
+
+| Stage | `--buffer` value |
+|-------|------------------|
+| A | `soxInputRingBytes` if set, otherwise the larger of `soxBufferBytes` and the default for the device |
+| B | `soxOutputBufferBytes` if set, otherwise `4096` |
+
+A small `soxBufferBytes` left over from an older install is deliberately not applied to the ring: it was set to smooth the output, which Stage B now handles, and would bring the overruns back. To shrink the ring on purpose, use `soxInputRingBytes`.
+
+Stage A also writes to the FIFO in `--buffer`-sized blocks, so its default depends on the number of input channels macOS reports: 8192 bytes per channel, capped at `131072`. That is a block every 41–46 ms and a ring of 165–186 ms at 44.1 kHz, from a mono mic up to an 18-channel interface. If the channel count is unknown, `131072` is used. An interface with many more channels or a much higher sample rate gets a proportionally shorter ring; raise `soxInputRingBytes` if it overruns.
+
+If the log still shows `coreaudio: unhandled buffer overrun`, raise `soxInputRingBytes`. Set `soxChunkStats` to see how steadily audio arrives. `node scripts/bench-sox-buffer.js` compares output buffer sizes on a paced pipe and needs `sox` and `pv`; it does not exercise coreaudio.
+
+The default device, and every non-macOS install, still use a single sox process via `node-record-lpcm16`. The `sox*Bytes` keys don't apply there.
+
+## Automatic capture restart
+
+If sox exits on its own during a broadcast, the agent restarts it after 500 ms, doubling up to 5 s, for at most 8 attempts (about 27 s). A capture that delivers audio for 30 s earns a fresh set of attempts. The server receives `audio_stream_error` only when all attempts fail; earlier failures appear only in the agent log as `Capture failed ... restart N/8`. After that, refreshing the device list or selecting the same device again during the broadcast starts a new round of attempts. Stopping the broadcast, switching device or disconnecting cancels a pending restart.
+
+The two stages succeed or fail together: if either exits, the other is killed straight away and the pair counts as one failure. The log says which stage went first and why, for example `Stage A (coreaudio) exited (code=0 signal=null): coreaudio: unhandled buffer overrun x3`.
+
+Refreshing the device list from the admin UI runs in the background and does not interrupt capture. If it fails, times out or returns unusable output, the previous list is kept.
+
+If a refresh shows that the selected device is gone, capture stops and the server gets an `audio_stream_error`. The agent then captures nothing until a device is selected again; it does not switch to the default device, which could put the wrong microphone on air. Selecting a device during a broadcast starts capture on it straight away. An agent that never had a device selected uses the default device as before.
+
+If macOS doesn't return a device list when the agent starts, the agent keeps retrying in the background (after 1 s, doubling up to once a minute) and registers again once it has one, so the server can restore the saved device. Until then a broadcast uses the default device.
+
+A capture that stops delivering audio without exiting is restarted the same way after `captureStallTimeoutMs`.
 
 ## Pre-shared key (agent auth)
 
@@ -209,7 +251,7 @@ The fix is to set the `channel` config option so sox uses `remix` to select whic
 }
 ```
 
-The startup log line shows the active spec, e.g. `[direct coreaudio, remix 1-8]`.
+The startup log line shows the active spec, e.g. `[direct coreaudio, remix 1-8, ring buffer 131072B, output buffer 4096B]`.
 
 To find which channel your mic is on, run sox manually and check per-channel RMS:
 
@@ -229,6 +271,9 @@ The channel(s) with a real RMS (not `-inf dB`) are the ones to include in `chann
 | `No agentPsk in config and AGENT_PSK env unset` warning at startup | Config has no key and env is empty. Works only if the server's PSK is also empty (enforcement off). |
 | Agent connects but never streams; server logs show no registration | Connection succeeded but `register_audio_source` was rejected. Look for `register_audio_source REJECTED` in the server log. |
 | `macOS Microphone permission denied for sox` on broadcast start | Add `/opt/homebrew/bin/sox` to System Settings → Privacy & Security → Microphone (see `--grant-mic` helper above). The `[direct coreaudio]` capture path usually bypasses this; the `node-record-lpcm16` path (default device on macOS) still needs the grant. |
+| `no audio for ...ms, device stalled or disconnected` in agent log | The device stopped delivering data, usually because it was unplugged or lost power. The agent retries; check the cable and power. |
+| `Selected device "..." is no longer available` | A device refresh no longer found it. Reconnect it and refresh the device list, or select another device. |
+| `coreaudio: unhandled buffer overrun` in agent log | The coreaudio ring filled up before sox could empty it. Raise `soxInputRingBytes` (see _Two-stage capture_ above). |
 | Server shows the agent registered + streaming, but viewers hear silence on a multi-channel interface | Set `channel: N` in `config.json` to pick the actual mic channel (see _Multi-channel audio interfaces_ above). |
 
 ## Dependencies

@@ -7,12 +7,16 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const { execFileSync, spawnSync, spawn } = require('child_process');
+const { execFile, execFileSync, spawnSync, spawn } = require('child_process');
 const { parseAudioDevices } = require('./scripts/parse-audio-devices');
 const { createCaptureGuard } = require('./capture-guard');
+const { createCaptureSupervisor } = require('./capture-supervisor');
+const { createSoxPipeline, CAPTURE_STAGE } = require('./sox-pipeline');
 const {
+  normalizeSetting,
   resolveSoxBufferConfig,
-  buildCoreaudioSoxArgs,
+  buildCaptureStageArgs,
+  buildDownmixStageArgs,
   probeSoxInputBuffer,
   chunkStatsRequested,
   createChunkGapTracker,
@@ -138,28 +142,16 @@ function normalizeChannelSpec(value) {
 
 const channelSpec = normalizeChannelSpec(config.channel);
 
-// Split sox's single `--buffer` (v1.4.2 used 131072, which also sized stdout
-// and made 16 kHz mono arrive in ~4 s bursts) into a large `--input-buffer`
-// and a small `--buffer`. Existing `soxBufferBytes` values are still honored
-// as `--buffer`. See sox-args.js for the SoX 14.4.2 semantics, including the
-// fact that the coreaudio ring follows `--buffer`, not `--input-buffer`.
-const { bufferBytes: soxBufferBytes, inputBufferBytes: soxInputBufferBytes } =
-  resolveSoxBufferConfig(config);
-// Probe the binary this daemon actually spawns. Non-macOS never takes the
-// direct coreaudio path, and SOX_BIN is a Homebrew path that does not exist
-// there — don't warn on every Linux start.
-const inputBufferSupported = process.platform === 'darwin'
-  ? probeSoxInputBuffer(SOX_BIN).supported
-  : false;
-if (process.platform === 'darwin' && soxInputBufferBytes > 0 && !inputBufferSupported) {
-  const { warnings } = buildCoreaudioSoxArgs({
-    deviceName: '',
-    bufferBytes: soxBufferBytes,
-    inputBufferBytes: soxInputBufferBytes,
-    inputBufferSupported: false,
-  });
-  for (const warning of warnings) console.warn(`[Agent] ${warning}`);
+// `--input-buffer` is only passed when configured. An unknown global option
+// makes sox exit, so check the binary first. Skipped off macOS, where SOX_BIN
+// doesn't exist and the direct path is never taken.
+if (process.platform === 'darwin' && resolveSoxBufferConfig(config).inputBufferBytes > 0
+    && !probeSoxInputBuffer(SOX_BIN).supported) {
+  console.warn('[Agent] sox does not advertise --input-buffer; ignoring soxInputBufferBytes.');
+  config.soxInputBufferBytes = 0;
 }
+// How long a capture may deliver nothing before it is restarted. 0 disables.
+const captureStallTimeoutMs = normalizeSetting(config.captureStallTimeoutMs, 5000, 1000);
 // Off unless config soxChunkStats or env SOX_CHUNK_STATS is set. Logs p50/p95/max
 // inter-arrival of sox stdout reads once a minute.
 const soxChunkStats = chunkStatsRequested(config, process.env);
@@ -190,34 +182,79 @@ function loadOrCreateAgentId() {
 
 const agentId = loadOrCreateAgentId();
 
-function enumerateDevices() {
+const DEVICE_QUERY = ['system_profiler', ['SPAudioDataType', '-json'], {
+  encoding: 'utf8',
+  timeout: 5000,
+  // SIGTERM can be ignored, and then the refresh would stay in flight forever.
+  killSignal: 'SIGKILL',
+}];
+
+function parseDevices(raw) {
+  const found = parseAudioDevices(raw);
+  console.log(`[Agent] Enumerated ${found.length} input device(s)`);
+  return found;
+}
+
+/**
+ * Startup only: nothing is streaming yet, and registration needs the list.
+ * Returns null when the list could not be read, as opposed to being empty.
+ */
+function enumerateDevicesSync() {
   try {
-    const raw = execFileSync('system_profiler', ['SPAudioDataType', '-json'], {
-      encoding: 'utf8',
-      timeout: 5000,
-    });
-    const devices = parseAudioDevices(raw);
-    console.log(`[Agent] Enumerated ${devices.length} input device(s)`);
-    return devices;
+    return parseDevices(execFileSync(...DEVICE_QUERY));
   } catch (err) {
     console.error(`[Agent] Device enumeration failed: ${err.message}`);
-    return [];
+    return null;
   }
 }
 
-let devices = enumerateDevices();
-let selectedDevice = null;
+/**
+ * Safe while streaming: system_profiler can take seconds. Rejects when it fails or
+ * its output is unusable.
+ */
+function enumerateDevices() {
+  return new Promise((resolve, reject) => {
+    execFile(...DEVICE_QUERY, (err, stdout) => (err ? reject(err) : resolve(stdout)));
+  }).then(parseDevices);
+}
+
+const startupDevices = enumerateDevicesSync();
+let devices = startupDevices ?? [];
+let deviceListKnown = startupDevices !== null;
 let refreshInFlight = false;
+let selectedDevice = null;
+// The selected device ({ id, name }) after it disappeared, until another one is
+// selected. Without a selection the agent normally records the default device;
+// after a loss that would put the wrong mic on air.
+let lostDevice = null;
+let lostDeviceReported = false;
+// Whether the server currently wants audio from us, streaming or not.
+let remoteBroadcastActive = false;
+
+// Without a device list the server can't restore the device it has saved for this
+// agent, so broadcasts would stay on the default mic. macOS only: elsewhere there
+// is no system_profiler, and the default device is the intended one.
+if (!deviceListKnown && process.platform === 'darwin') retryStartupEnumeration();
+
+function retryStartupEnumeration(delayMs = 1000) {
+  setTimeout(async () => {
+    if (!deviceListKnown && !refreshInFlight && await updateDevices()) {
+      // The server replies with the saved device, or registration waits for 'connect'.
+      if (socket.connected) registerAudioSource();
+    }
+    if (!deviceListKnown) retryStartupEnumeration(Math.min(delayMs * 2, 60000));
+  }, delayMs);
+}
 
 const DEVICE_ID = 'mac-daemon-mic';
-// 4096 int16 samples × 2 bytes = 8192 bytes ≈ 250 ms at 16 kHz — matches browser chunk size
-const CHUNK_SIZE = 8192;
+// 2048 int16 samples × 2 bytes = 4096 bytes = 128 ms at 16 kHz. Matches Stage B's
+// default output buffer, so each sox write goes out as one chunk.
+const CHUNK_SIZE = 4096;
 
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
 
-let recording = null;
 let isStreaming = false;
 let audioBuffer = Buffer.alloc(0);
 let chunkGapTracker = null;
@@ -228,19 +265,32 @@ function stopChunkGapTracker() {
   chunkGapTracker = null;
 }
 
-function soxBufferLogSuffix() {
-  const parts = [];
-  if (soxInputBufferBytes > 0 && inputBufferSupported) parts.push(`input-buffer ${soxInputBufferBytes}B`);
-  else if (soxInputBufferBytes > 0) parts.push('input-buffer unsupported');
-  if (soxBufferBytes > 0) parts.push(`buffer ${soxBufferBytes}B`);
-  return parts.length ? `, ${parts.join(', ')}` : '';
+function describeSoxBuffers({ inputRingBytes, outputBufferBytes, inputBufferBytes }) {
+  const size = (bytes) => (bytes > 0 ? `${bytes}B` : 'sox default');
+  return `ring buffer ${size(inputRingBytes)}, output buffer ${size(outputBufferBytes)}`
+    + (inputBufferBytes > 0 ? `, input-buffer ${inputBufferBytes}B` : '');
 }
 
-// Guarantees a single audio-capture (sox) process at a time. Tracks spawned
-// captures and force-kills leftovers so a restart/source-toggle can't leave
-// two sox feeding the socket (which doubled audio into Scribe → duplicate
-// transcripts). See capture-guard.js.
+// Guarantees a single audio capture at a time. Tracks spawned sox processes and
+// force-kills leftovers so a restart/source-toggle can't leave two captures
+// feeding the socket (which doubled audio into Scribe → duplicate transcripts).
+// See capture-guard.js.
 const captureGuard = createCaptureGuard();
+
+// Restarts sox when it exits on its own. See capture-supervisor.js.
+let captureLogLine = '';
+const captureSupervisor = createCaptureSupervisor({
+  guard: captureGuard,
+  onData: onAudioData,
+  onSpawn: () => {
+    // A partial chunk from a dead capture could end mid-sample.
+    audioBuffer = Buffer.alloc(0);
+    console.log(captureLogLine);
+  },
+  onGiveUp: emitStreamError,
+  stallTimeoutMs: captureStallTimeoutMs,
+  log: (line) => console.warn(line),
+});
 
 // ---------------------------------------------------------------------------
 // Socket.io connection
@@ -261,20 +311,26 @@ socket.on('agent_auth_error', (err) => {
   console.error(`[Agent] Fix the agentPsk in ${CONFIG_PATH} (or AGENT_PSK env var) and restart.`);
 });
 
-socket.on('connect', () => {
-  console.log(`[Agent] Connected (${socket.id})`);
+function registerAudioSource() {
   socket.emit('register_audio_source', {
     agentId,
     label,
     deviceId: DEVICE_ID,
-    devices,
+    devices: devices.map(({ id, name }) => ({ id, name })),
     selectedDevice,
   });
+}
+
+socket.on('connect', () => {
+  console.log(`[Agent] Connected (${socket.id})`);
+  registerAudioSource();
   console.log(`[Agent] Registered as audio source: "${label}" (${devices.length} device(s), selected=${selectedDevice ?? 'none'})`);
 });
 
 socket.on('disconnect', (reason) => {
   console.log(`[Agent] Disconnected: ${reason}`);
+  remoteBroadcastActive = false; // the server sends the status again on reconnect
+  lostDeviceReported = false;
   stopStreaming();
 });
 
@@ -287,6 +343,8 @@ socket.on('connect_error', (err) => {
 // be the one streaming. Any other state means stop.
 socket.on('broadcast_status', (data) => {
   const shouldStream = data.active && data.source === 'remote';
+  remoteBroadcastActive = shouldStream;
+  if (!shouldStream) lostDeviceReported = false;
 
   if (shouldStream && !isStreaming) {
     console.log('[Agent] Broadcast started (remote) — starting mic stream');
@@ -307,39 +365,59 @@ socket.on('select_device', (data) => {
     socket.emit('audio_stream_error', { deviceId: id, message: 'device not available on this agent' });
     return;
   }
-  if (id === selectedDevice) return;
+  // Selecting the current device again is a retry if its capture has given up.
+  if (id === selectedDevice && (isStreaming || !remoteBroadcastActive)) return;
 
   console.log(`[Agent] Switching selected device ${selectedDevice ?? 'none'} → ${id}`);
-  const wasStreaming = isStreaming;
-  if (wasStreaming) stopStreaming();
+  stopStreaming();
   selectedDevice = id;
-  if (wasStreaming) startStreaming();
+  lostDevice = null;
+  lostDeviceReported = false;
+  // Not just when we were streaming: after a loss, this is what the broadcast
+  // has been waiting for.
+  if (remoteBroadcastActive) startStreaming();
 });
 
-socket.on('refresh_devices', () => {
+/**
+ * Re-read the device list without blocking, and stop capture if the selected
+ * device is gone. Resolves to false, changing nothing, if the list can't be read.
+ */
+async function updateDevices() {
+  refreshInFlight = true;
+  try {
+    const previous = devices;
+    devices = await enumerateDevices();
+    deviceListKnown = true;
+    // Everything below sees the state as of now, not as of the request: the
+    // device and the stream can both have changed meanwhile.
+    if (selectedDevice && !devices.some((d) => d.id === selectedDevice)) {
+      console.log(`[Agent] Previously selected device ${selectedDevice} is gone — clearing selection`);
+      lostDevice = previous.find((d) => d.id === selectedDevice) ?? { id: selectedDevice, name: selectedDevice };
+      selectedDevice = null;
+      stopStreaming();
+      if (remoteBroadcastActive) reportLostDevice();
+    }
+    return true;
+  } catch (err) {
+    // This says nothing about the devices, so it must not end a broadcast.
+    console.error(`[Agent] Device enumeration failed, keeping the previous list: ${err.message}`);
+    return false;
+  } finally {
+    refreshInFlight = false;
+  }
+}
+
+socket.on('refresh_devices', async () => {
   if (refreshInFlight) {
     console.log('[Agent] refresh_devices already in flight — ignoring');
     return;
   }
-  refreshInFlight = true;
-  try {
-    console.log('[Agent] Re-enumerating devices on admin request');
-    devices = enumerateDevices();
-    if (selectedDevice && !devices.some((d) => d.id === selectedDevice)) {
-      console.log(`[Agent] Previously selected device ${selectedDevice} is gone — clearing selection`);
-      selectedDevice = null;
-      if (isStreaming) stopStreaming();
-    }
-    socket.emit('register_audio_source', {
-      agentId,
-      label,
-      deviceId: DEVICE_ID,
-      devices,
-      selectedDevice,
-    });
-  } finally {
-    refreshInFlight = false;
-  }
+  console.log('[Agent] Re-enumerating devices on admin request');
+  await updateDevices();
+  // Even after a failure, so the admin gets an answer. When disconnected, the
+  // 'connect' handler registers with the new list; emitting here would queue a
+  // duplicate.
+  if (socket.connected) registerAudioSource();
 });
 
 // ---------------------------------------------------------------------------
@@ -353,8 +431,11 @@ socket.on('refresh_devices', () => {
  * denial, (b) sox's stderr leaking the "no default audio device"
  * message that means the device-name path is broken. We distinguish
  * by inspecting the captured stderr string when we have one.
+ *
+ * `stage` is the failed stage of the two-stage capture, or null for the
+ * single-process default recorder.
  */
-function diagnoseStreamError(err, msSinceStart, bytesReceived, stderrBuf) {
+function diagnoseStreamError(err, msSinceStart, bytesReceived, stderrBuf, stage) {
   const rawMsg = err?.message ?? '';
   const stderr = (stderrBuf ?? '').toString();
   // sox's "no default audio device configured" fires when we set
@@ -371,9 +452,12 @@ function diagnoseStreamError(err, msSinceStart, bytesReceived, stderrBuf) {
     ].join(' ');
   }
   // Fall back to the heuristic: fast empty-stderr exit on macOS most
-  // often means TCC (the silent-kill pattern).
+  // often means TCC (the silent-kill pattern). If sox said why it failed,
+  // believe it. Of the two stages, only Stage A opens the device.
+  const couldBeTcc = !stderr.trim() && (!stage || stage === CAPTURE_STAGE);
   const looksLikeTccDenial =
     process.platform === 'darwin' &&
+    couldBeTcc &&
     bytesReceived === 0 &&
     msSinceStart < 800 &&
     (!rawMsg || rawMsg.trim() === '' || /exited|killed|signal/i.test(rawMsg));
@@ -393,57 +477,63 @@ function diagnoseStreamError(err, msSinceStart, bytesReceived, stderrBuf) {
  * type name (not a coreaudio device name), causing "no default audio
  * device configured" errors when a named device is selected.
  *
- * Spawns sox directly with `-t coreaudio "Device Name"` which is the
- * documented way to pick a specific coreaudio input device. Streams
- * 16 kHz / 16-bit / mono signed PCM on stdout.
- *
- * Returns an object with the same shape as node-record-lpcm16's
- * recorder so the caller's stream() interface works unchanged.
+ * Uses sox's `-t coreaudio "Device Name"`, the documented way to pick a specific
+ * coreaudio input device, as the first of two piped stages. The result streams
+ * 16 kHz / 16-bit / mono signed PCM. See sox-pipeline.js.
  */
-function startSoxCoreaudio(deviceName) {
-  // Global options precede the input spec. `--input-buffer` is omitted when
-  // this sox doesn't advertise it (see the startup warning).
-  const { args } = buildCoreaudioSoxArgs({
-    deviceName,
-    channelSpec,
-    bufferBytes: soxBufferBytes,
-    inputBufferBytes: soxInputBufferBytes,
-    inputBufferSupported,
+function startSoxCoreaudio(deviceName, soxBuffers) {
+  return createSoxPipeline({
+    spawn,
+    soxBin: SOX_BIN,
+    captureArgs: buildCaptureStageArgs({ deviceName, ...soxBuffers }),
+    downmixArgs: buildDownmixStageArgs({ channelSpec, ...soxBuffers }),
+    guard: captureGuard,
   });
-  const child = spawn(SOX_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-  // Track this capture so leftovers can be force-killed before the next start.
-  captureGuard.register(child);
+}
+
+/** node-record-lpcm16 capture of the default device, as a single process. */
+function startDefaultRecorder() {
+  const rec = recorder.record({
+    sampleRate: 16000,
+    channels: 1,
+    audioType: 'raw',
+    encoding: 'signed-integer',
+    bits: 16,
+  });
   return {
-    process: child,
-    stream: () => child.stdout,
-    stderr: child.stderr,
-    // Reliable stop: SIGTERM, then SIGKILL if sox lingers (a large --buffer can
-    // make it slow to exit). Fire-and-forget SIGTERM was how the old sox
-    // outlived a stopStreaming() and became a duplicate on the next start.
-    stop: () => captureGuard.forceKill(child),
+    process: rec.process,
+    stream: () => rec.stream(),
+    stderr: rec.process.stderr,
+    stop: () => rec.stop(),
   };
+}
+
+/** Once per broadcast: the server repeats broadcast_status freely. */
+function reportLostDevice() {
+  if (lostDeviceReported) return;
+  lostDeviceReported = true;
+  const message = `Selected device "${lostDevice.name}" is no longer available. Reconnect it and refresh, or select another device.`;
+  console.error(`[Agent] Not capturing: ${message}`);
+  socket.emit('audio_stream_error', { deviceId: lostDevice.id, message });
 }
 
 function startStreaming() {
   if (isStreaming) return;
+  if (lostDevice) {
+    reportLostDevice();
+    return;
+  }
   isStreaming = true;
   stopChunkGapTracker();
   chunkGapTracker = createChunkGapTracker({
     enabled: soxChunkStats,
     onReport: (stats) => console.log(formatChunkGapStats(stats)),
   });
-  // Belt-and-suspenders: kill any capture that leaked from a previous cycle
-  // BEFORE spawning the new one, so two sox can never coexist.
-  captureGuard.sweep(null);
-  // Tag this capture; a stale sox's delayed exit handler checks its own gen
-  // and bails instead of corrupting this capture's state.
-  const myGen = captureGuard.nextGen();
   audioBuffer = Buffer.alloc(0);
-  let bytesReceived = 0;
-  const startedAt = Date.now();
-  let stderrBuf = '';
 
-  const deviceName = devices.find((d) => d.id === selectedDevice)?.name;
+  // Resolved once, so a restart never silently falls back to another device.
+  const device = devices.find((d) => d.id === selectedDevice);
+  const deviceName = device?.name;
 
   // macOS-specific: when a named device is selected, spawn sox directly
   // with `-t coreaudio "Name"` because node-record-lpcm16's AUDIODEV
@@ -451,69 +541,36 @@ function startStreaming() {
   // device + Linux all stay on the library's normal path.
   const useDirectSox = process.platform === 'darwin' && deviceName;
 
-  try {
-    if (useDirectSox) {
-      recording = startSoxCoreaudio(deviceName);
-      recording.stderr.on('data', (chunk) => { stderrBuf += chunk.toString(); });
-      recording.stream()
-        .on('data', onAudioData)
-        .on('error', (err) => emitStreamError(err));
-      recording.process.on('exit', (code, signal) => {
-        // A newer capture already owns the state — this is a stale/leftover sox
-        // exiting (e.g. one we just swept). Ignore so it can't tear down the
-        // live capture.
-        if (!captureGuard.isCurrent(myGen)) return;
-        if (!isStreaming) return; // intentional stop
-        // sox exiting on its own = error path
-        const msSinceStart = Date.now() - startedAt;
-        const synthMsg = stderrBuf || `sox exited (code=${code} signal=${signal})`;
-        emitStreamError({ message: synthMsg });
-      });
-      console.log(`[Agent] Mic capture running (16 kHz, 16-bit mono PCM) on ${deviceName} [direct coreaudio${channelSpec ? `, remix ${channelSpec}` : ''}${soxBufferLogSuffix()}]`);
-    } else {
-      const recordOpts = {
-        sampleRate: 16000,
-        channels: 1,
-        audioType: 'raw',
-        encoding: 'signed-integer',
-        bits: 16,
-      };
-      recording = recorder.record(recordOpts);
-      recording
-        .stream()
-        .on('data', onAudioData)
-        .on('error', (err) => emitStreamError(err));
-      console.log(`[Agent] Mic capture running (16 kHz, 16-bit mono PCM) on default device`);
-    }
-  } catch (err) {
-    emitStreamError(err);
-    return;
-  }
+  const soxBuffers = resolveSoxBufferConfig(config, { channels: device?.channels });
 
-  function onAudioData(chunk) {
-    if (chunkGapTracker) chunkGapTracker.note(chunk.length);
-    bytesReceived += chunk.length;
-    audioBuffer = Buffer.concat([audioBuffer, chunk]);
-    while (audioBuffer.length >= CHUNK_SIZE) {
-      const slice = audioBuffer.subarray(0, CHUNK_SIZE);
-      audioBuffer = audioBuffer.subarray(CHUNK_SIZE);
-      socket.emit('audio_chunk', { audio: slice.toString('base64') });
-    }
-  }
+  captureLogLine = useDirectSox
+    ? `[Agent] Mic capture running (16 kHz, 16-bit mono PCM) on ${deviceName} [direct coreaudio${channelSpec ? `, remix ${channelSpec}` : ''}, ${describeSoxBuffers(soxBuffers)}]`
+    : '[Agent] Mic capture running (16 kHz, 16-bit mono PCM) on default device';
 
-  function emitStreamError(err) {
-    if (!isStreaming) return; // already torn down
-    stopChunkGapTracker();
-    const msSinceStart = Date.now() - startedAt;
-    const message = diagnoseStreamError(err, msSinceStart, bytesReceived, stderrBuf);
-    console.error(`[Agent] Audio stream error: ${message} (raw="${err?.message ?? ''}", stderr="${stderrBuf.slice(0, 200).trim()}", bytes=${bytesReceived}, ms=${msSinceStart})`);
-    socket.emit('audio_stream_error', {
-      deviceId: selectedDevice ?? '',
-      message,
-    });
-    isStreaming = false;
-    recording = null;
+  captureSupervisor.start(useDirectSox ? () => startSoxCoreaudio(deviceName, soxBuffers) : startDefaultRecorder);
+}
+
+function onAudioData(chunk) {
+  if (chunkGapTracker) chunkGapTracker.note(chunk.length);
+  audioBuffer = Buffer.concat([audioBuffer, chunk]);
+  while (audioBuffer.length >= CHUNK_SIZE) {
+    const slice = audioBuffer.subarray(0, CHUNK_SIZE);
+    audioBuffer = audioBuffer.subarray(CHUNK_SIZE);
+    socket.emit('audio_chunk', { audio: slice.toString('base64') });
   }
+}
+
+/** Called once restarts are exhausted. */
+function emitStreamError({ error, msSinceStart, bytesReceived, stderr, attempts, stage }) {
+  stopChunkGapTracker();
+  isStreaming = false;
+  const diagnosis = diagnoseStreamError(error, msSinceStart, bytesReceived, stderr, stage);
+  const message = `${diagnosis} (gave up after ${attempts} restart attempts; to try again, refresh the device list or select the device again)`;
+  console.error(`[Agent] Audio stream error: ${message} (stderr="${stderr.slice(-200).trim()}", bytes=${bytesReceived}, ms=${msSinceStart})`);
+  socket.emit('audio_stream_error', {
+    deviceId: selectedDevice ?? '',
+    message,
+  });
 }
 
 function stopStreaming() {
@@ -521,22 +578,7 @@ function stopStreaming() {
   isStreaming = false;
   audioBuffer = Buffer.alloc(0);
   stopChunkGapTracker();
-  // Invalidate any in-flight capture: a lingering sox's exit handler will now
-  // see a newer generation and bail.
-  captureGuard.nextGen();
-
-  if (recording) {
-    try {
-      recording.stop();
-    } catch {
-      // ignore errors on cleanup
-    }
-    recording = null;
-  }
-  // Final guard: force-kill anything still tracked (covers the non-direct-sox
-  // recorder path and any straggler).
-  captureGuard.sweep(null);
-
+  captureSupervisor.stop();
   console.log('[Agent] Mic capture stopped');
 }
 
@@ -551,5 +593,8 @@ function shutdown(signal) {
   process.exit(0);
 }
 
+// process.exit() cancels the guard's SIGTERM → SIGKILL escalation, so a sox stuck
+// in coreaudio would outlive the agent and keep the device open.
+process.on('exit', () => captureGuard.killAllNow());
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
